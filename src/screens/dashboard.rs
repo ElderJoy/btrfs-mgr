@@ -1,0 +1,637 @@
+//! Dashboard screen (FR-1): read-only overview of all btrfs filesystems.
+//!
+//! Layout:
+//!   - One block per filesystem: device info header + usage bar + subvolume table
+//!   - Status/error bar above the keybindings help bar at the bottom
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, TableState},
+    Frame,
+};
+
+use crate::app::{AppState, Message, NavDirection};
+use crate::model::Filesystem;
+
+// ---------------------------------------------------------------------------
+// Public entry points (match ScreenRenderer convention)
+// ---------------------------------------------------------------------------
+
+/// Render the dashboard into `area`.
+pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
+    // Split the full area into: main content | status bar | help bar
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),    // main content
+            Constraint::Length(1), // status / error line
+            Constraint::Length(1), // keybinding help
+        ])
+        .split(area);
+
+    render_main(state, frame, chunks[0]);
+    render_status_bar(state, frame, chunks[1]);
+    render_help_bar(frame, chunks[2]);
+}
+
+/// Handle a key event on the dashboard. Returns `Some(Message)` if consumed.
+pub fn handle_key(_state: &AppState, key: KeyEvent) -> Option<Message> {
+    // Ignore modifier-augmented keys except plain inputs.
+    if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+        return None;
+    }
+
+    match key.code {
+        // Navigation — routed through TEA update loop
+        KeyCode::Char('j') | KeyCode::Down => Some(Message::Navigate(NavDirection::Down)),
+        KeyCode::Char('k') | KeyCode::Up => Some(Message::Navigate(NavDirection::Up)),
+
+        // Refresh data
+        KeyCode::Char('r') | KeyCode::Char('R') => Some(Message::Refresh),
+
+        // Quit is handled as a global key in update() — not consumed here.
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main content area
+// ---------------------------------------------------------------------------
+
+fn render_main(state: &AppState, frame: &mut Frame, area: Rect) {
+    if state.loading && state.filesystems.is_empty() {
+        let spinner =
+            Paragraph::new("Loading filesystem data…").style(Style::default().fg(Color::Yellow));
+        frame.render_widget(spinner, area);
+        return;
+    }
+
+    if state.filesystems.is_empty() {
+        let msg = Paragraph::new(
+            "No mounted btrfs filesystems found.\n\nMake sure at least one btrfs filesystem is mounted.",
+        )
+        .style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(msg, area);
+        return;
+    }
+
+    // One block per filesystem, stacked vertically.
+    // Give each filesystem an equal share; this is simple and works for 1-3 filesystems.
+    let fs_count = state.filesystems.len();
+    let constraints: Vec<Constraint> = (0..fs_count)
+        .map(|_| Constraint::Ratio(1, fs_count as u32))
+        .collect();
+
+    let fs_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    for (idx, fs) in state.filesystems.iter().enumerate() {
+        let is_selected_fs = idx == state.selected_fs_idx;
+        render_filesystem_block(
+            state,
+            frame,
+            fs_chunks[idx],
+            fs,
+            is_selected_fs,
+            state.selected_sv_idx,
+        );
+    }
+}
+
+fn render_filesystem_block(
+    state: &AppState,
+    frame: &mut Frame,
+    area: Rect,
+    fs: &Filesystem,
+    is_selected: bool,
+    selected_sv_idx: usize,
+) {
+    let border_style = if is_selected {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+
+    let title = format!(
+        " {} ({}) — {} ",
+        fs.label,
+        shorten_path(state, &fs.device_path),
+        fs.device_model
+    );
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(border_style);
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Inner layout: usage bar (3 lines) + subvolume table (rest)
+    let inner_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(3)])
+        .split(inner);
+
+    render_usage_bar(frame, inner_chunks[0], fs);
+    render_subvolume_table(frame, inner_chunks[1], fs, is_selected, selected_sv_idx);
+}
+
+fn render_usage_bar(frame: &mut Frame, area: Rect, fs: &Filesystem) {
+    let ratio = if fs.total_bytes > 0 {
+        fs.used_bytes as f64 / fs.total_bytes as f64
+    } else {
+        0.0
+    };
+    let percent = (ratio * 100.0) as u16;
+
+    // Color thresholds per architecture spec:
+    //   <60% → green, 60-80% → yellow, >80% → red
+    let color = usage_color(ratio);
+
+    let label = format!(
+        "{} used / {} total ({percent}%)",
+        format_bytes(fs.used_bytes),
+        format_bytes(fs.total_bytes),
+    );
+
+    let gauge = Gauge::default()
+        .gauge_style(Style::default().fg(color))
+        .ratio(ratio.clamp(0.0, 1.0))
+        .label(label);
+
+    frame.render_widget(gauge, area);
+}
+
+fn render_subvolume_table(
+    frame: &mut Frame,
+    area: Rect,
+    fs: &Filesystem,
+    is_selected_fs: bool,
+    selected_sv_idx: usize,
+) {
+    let header_style = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+    let header = Row::new(vec![
+        Cell::from("ID"),
+        Cell::from("Path"),
+        Cell::from("Referenced"),
+        Cell::from("Quota limit"),
+        Cell::from("Flags"),
+    ])
+    .style(header_style);
+
+    let rows: Vec<Row> = fs
+        .subvolumes
+        .iter()
+        .enumerate()
+        .map(|(idx, sv)| {
+            let is_row_selected = is_selected_fs && idx == selected_sv_idx;
+            let row_style = if is_row_selected {
+                Style::default().bg(Color::DarkGray).fg(Color::White)
+            } else {
+                Style::default()
+            };
+
+            let quota_str = match sv.quota.max_referenced {
+                Some(limit) => format_bytes(limit),
+                None => "—".to_owned(),
+            };
+            let ref_str = if sv.quota.referenced > 0 {
+                format_bytes(sv.quota.referenced)
+            } else {
+                "—".to_owned()
+            };
+
+            let mut flags = Vec::new();
+            if sv.is_snapshot {
+                flags.push("snap");
+            }
+            if sv.is_readonly {
+                flags.push("ro");
+            }
+            if sv.is_mounted {
+                flags.push("mnt");
+            }
+            let flags_str = if flags.is_empty() {
+                "—".to_owned()
+            } else {
+                flags.join(" ")
+            };
+
+            Row::new(vec![
+                Cell::from(sv.id.to_string()),
+                Cell::from(sv.path.clone()),
+                Cell::from(ref_str),
+                Cell::from(quota_str),
+                Cell::from(flags_str),
+            ])
+            .style(row_style)
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(6),  // ID
+        Constraint::Min(20),    // Path
+        Constraint::Length(12), // Referenced
+        Constraint::Length(12), // Quota limit
+        Constraint::Length(12), // Flags
+    ];
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
+
+    if is_selected_fs {
+        let mut table_state = TableState::default();
+        if !fs.subvolumes.is_empty() {
+            table_state.select(Some(selected_sv_idx));
+        }
+        frame.render_stateful_widget(table, area, &mut table_state);
+    } else {
+        // Render non-selected filesystem tables without a selection highlight.
+        frame.render_widget(table, area);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status and help bars
+// ---------------------------------------------------------------------------
+
+fn render_status_bar(state: &AppState, frame: &mut Frame, area: Rect) {
+    let (text, style) = if let Some(err) = &state.error_message {
+        let spans = vec![
+            Span::styled(
+                " ERROR ",
+                Style::default()
+                    .bg(Color::Red)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(err.as_str(), Style::default().fg(Color::Red)),
+        ];
+        (Line::from(spans), Style::default())
+    } else if let Some(status) = &state.status_message {
+        let spans = vec![
+            Span::styled(" ● ", Style::default().fg(Color::Yellow)),
+            Span::styled(status.as_str(), Style::default().fg(Color::Yellow)),
+        ];
+        (Line::from(spans), Style::default())
+    } else {
+        (Line::from(""), Style::default())
+    };
+
+    frame.render_widget(Paragraph::new(text).style(style), area);
+}
+
+fn render_help_bar(frame: &mut Frame, area: Rect) {
+    let keys = vec![(" j/k ", "navigate"), (" r ", "refresh"), (" q ", "quit")];
+
+    let mut spans: Vec<Span> = Vec::new();
+    for (key, desc) in keys {
+        spans.push(Span::styled(
+            key,
+            Style::default().bg(Color::DarkGray).fg(Color::White),
+        ));
+        spans.push(Span::styled(
+            format!(" {desc}  "),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+
+/// Choose a colour for usage bars based on fill ratio.
+///
+/// Thresholds per architecture spec: <60% green, 60-80% yellow, >80% red.
+fn usage_color(ratio: f64) -> Color {
+    if ratio < 0.60 {
+        Color::Green
+    } else if ratio < 0.80 {
+        Color::Yellow
+    } else {
+        Color::Red
+    }
+}
+
+/// Format a byte count as a human-readable string (GiB / MiB / KiB / B).
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const KIB: u64 = 1 << 10;
+
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Replace the user's home directory prefix with `~/` in path strings.
+fn shorten_path(state: &AppState, path: &str) -> String {
+    let home = state.config.home_dir.to_string_lossy();
+    if !home.is_empty() && path.starts_with(home.as_ref()) {
+        format!("~{}", &path[home.len()..])
+    } else {
+        path.to_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{AppState, Message, NavDirection};
+    use crate::config::AppConfig;
+    use crate::model::{Filesystem, QuotaInfo, Subvolume};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::path::PathBuf;
+
+    fn key_msg_is_navigate(msg: &Option<Message>, expected_dir: NavDirection) -> bool {
+        matches!(msg, Some(Message::Navigate(dir)) if *dir == expected_dir)
+    }
+
+    fn make_config() -> AppConfig {
+        AppConfig {
+            fstab_path: PathBuf::from("/etc/fstab"),
+            tick_rate_ms: 250,
+            cmd_timeout_secs: 30,
+            compsize_timeout_secs: 120,
+            scrub_poll_secs: 2,
+            username: "testuser".to_owned(),
+            home_dir: PathBuf::from("/home/testuser"),
+            min_btrfs_version: (6, 1),
+        }
+    }
+
+    fn make_subvolume(id: u64, path: &str) -> Subvolume {
+        Subvolume {
+            id,
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            path: path.to_owned(),
+            mount_point: None,
+            is_mounted: false,
+            is_snapshot: false,
+            is_readonly: false,
+            parent_uuid: None,
+            uuid: format!("sv-uuid-{id}"),
+            generation: 1,
+            quota: QuotaInfo::default(),
+            fs_uuid: "test-fs-uuid".to_owned(),
+        }
+    }
+
+    fn make_filesystem_with_subvols(count: usize) -> Filesystem {
+        let subvolumes = (0..count)
+            .map(|i| make_subvolume(256 + i as u64, &format!("subvol-{i}")))
+            .collect();
+        Filesystem {
+            label: "test-label".to_owned(),
+            uuid: "test-fs-uuid".to_owned(),
+            device_path: "/dev/sda1".to_owned(),
+            device_model: "Test Drive".to_owned(),
+            total_bytes: 100 * (1u64 << 30),
+            used_bytes: 50 * (1u64 << 30),
+            free_bytes: 50 * (1u64 << 30),
+            subvolumes,
+            any_mount_point: PathBuf::from("/mnt"),
+        }
+    }
+
+    fn plain_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn shift_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::SHIFT)
+    }
+
+    // -----------------------------------------------------------------------
+    // format_bytes
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_format_bytes_zero() {
+        assert_eq!(format_bytes(0), "0 B");
+    }
+
+    #[test]
+    fn test_format_bytes_below_kib() {
+        assert_eq!(format_bytes(999), "999 B");
+    }
+
+    #[test]
+    fn test_format_bytes_exactly_kib() {
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+    }
+
+    #[test]
+    fn test_format_bytes_exactly_mib() {
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MiB");
+    }
+
+    #[test]
+    fn test_format_bytes_exactly_gib() {
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.0 GiB");
+    }
+
+    #[test]
+    fn test_format_bytes_fractional_gib() {
+        // 1.5 GiB
+        let bytes = (1.5_f64 * 1024.0 * 1024.0 * 1024.0) as u64;
+        assert_eq!(format_bytes(bytes), "1.5 GiB");
+    }
+
+    #[test]
+    fn test_format_bytes_just_below_mib_uses_kib() {
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1024.0 KiB");
+    }
+
+    // -----------------------------------------------------------------------
+    // usage_color
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_usage_color_below_sixty_percent_is_green() {
+        assert_eq!(usage_color(0.0), Color::Green);
+        assert_eq!(usage_color(0.59), Color::Green);
+    }
+
+    #[test]
+    fn test_usage_color_exactly_sixty_percent_is_yellow() {
+        assert_eq!(usage_color(0.60), Color::Yellow);
+    }
+
+    #[test]
+    fn test_usage_color_between_sixty_and_eighty_is_yellow() {
+        assert_eq!(usage_color(0.70), Color::Yellow);
+        assert_eq!(usage_color(0.79), Color::Yellow);
+    }
+
+    #[test]
+    fn test_usage_color_exactly_eighty_percent_is_red() {
+        assert_eq!(usage_color(0.80), Color::Red);
+    }
+
+    #[test]
+    fn test_usage_color_above_eighty_percent_is_red() {
+        assert_eq!(usage_color(0.95), Color::Red);
+        assert_eq!(usage_color(1.0), Color::Red);
+    }
+
+    // -----------------------------------------------------------------------
+    // handle_key
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_handle_key_q_not_consumed_by_dashboard() {
+        // 'q' is handled as a global key in update(), not by dashboard::handle_key
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, plain_key(KeyCode::Char('q')));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_handle_key_j_returns_navigate_down() {
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, plain_key(KeyCode::Char('j')));
+        assert!(key_msg_is_navigate(&result, NavDirection::Down));
+    }
+
+    #[test]
+    fn test_handle_key_down_arrow_returns_navigate_down() {
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, plain_key(KeyCode::Down));
+        assert!(key_msg_is_navigate(&result, NavDirection::Down));
+    }
+
+    #[test]
+    fn test_handle_key_k_returns_navigate_up() {
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, plain_key(KeyCode::Char('k')));
+        assert!(key_msg_is_navigate(&result, NavDirection::Up));
+    }
+
+    #[test]
+    fn test_handle_key_up_arrow_returns_navigate_up() {
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, plain_key(KeyCode::Up));
+        assert!(key_msg_is_navigate(&result, NavDirection::Up));
+    }
+
+    #[test]
+    fn test_handle_key_r_lowercase_returns_refresh() {
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, plain_key(KeyCode::Char('r')));
+        assert!(matches!(result, Some(Message::Refresh)));
+    }
+
+    #[test]
+    fn test_handle_key_r_uppercase_returns_refresh() {
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, shift_key(KeyCode::Char('R')));
+        assert!(matches!(result, Some(Message::Refresh)));
+    }
+
+    #[test]
+    fn test_handle_key_unrecognized_returns_none() {
+        let state = AppState::new(make_config());
+        let result = handle_key(&state, plain_key(KeyCode::Char('x')));
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_handle_key_ctrl_modifier_returns_none() {
+        // Ctrl+j must not be treated as navigation (Ctrl is not SHIFT).
+        let state = AppState::new(make_config());
+        let key = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        let result = handle_key(&state, key);
+        assert!(result.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Navigation via Message::Navigate (routed through TEA update)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_navigate_down_increments_selection() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem_with_subvols(3)];
+        state.selected_sv_idx = 0;
+        crate::app::update(&mut state, Message::Navigate(NavDirection::Down));
+        assert_eq!(state.selected_sv_idx, 1);
+    }
+
+    #[test]
+    fn test_navigate_down_clamps_at_last_subvolume() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem_with_subvols(3)];
+        state.selected_sv_idx = 2;
+        crate::app::update(&mut state, Message::Navigate(NavDirection::Down));
+        assert_eq!(state.selected_sv_idx, 2);
+    }
+
+    #[test]
+    fn test_navigate_up_decrements_selection() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem_with_subvols(3)];
+        state.selected_sv_idx = 2;
+        crate::app::update(&mut state, Message::Navigate(NavDirection::Up));
+        assert_eq!(state.selected_sv_idx, 1);
+    }
+
+    #[test]
+    fn test_navigate_up_clamps_at_zero() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem_with_subvols(3)];
+        state.selected_sv_idx = 0;
+        crate::app::update(&mut state, Message::Navigate(NavDirection::Up));
+        assert_eq!(state.selected_sv_idx, 0);
+    }
+
+    #[test]
+    fn test_navigate_empty_subvolumes_is_noop() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem_with_subvols(0)];
+        state.selected_sv_idx = 0;
+        crate::app::update(&mut state, Message::Navigate(NavDirection::Down));
+        assert_eq!(state.selected_sv_idx, 0);
+    }
+
+    #[test]
+    fn test_navigate_no_filesystems_is_noop() {
+        let mut state = AppState::new(make_config());
+        state.selected_sv_idx = 0;
+        crate::app::update(&mut state, Message::Navigate(NavDirection::Down));
+        assert_eq!(state.selected_sv_idx, 0);
+    }
+
+    #[test]
+    fn test_navigate_single_subvolume_down_stays_at_zero() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem_with_subvols(1)];
+        state.selected_sv_idx = 0;
+        crate::app::update(&mut state, Message::Navigate(NavDirection::Down));
+        assert_eq!(state.selected_sv_idx, 0);
+    }
+}
