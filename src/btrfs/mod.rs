@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use crate::app::Message;
 use crate::config::AppConfig;
 use crate::model::{Filesystem, QuotaInfo, Subvolume};
+use crate::privilege::{InternalOp, PrivilegeGate};
 
 use self::types::{LsblkDevice, LsblkOutput, MountInfo};
 
@@ -79,9 +80,156 @@ impl BtrfsRunner {
                     self.execute(c);
                 }
             }
-            // All other commands are Phase 2+ — ignore silently for now.
-            _ => {}
+
+            // Privileged commands — dispatched via PrivilegeGate.
+            crate::app::Command::ChangeQuota {
+                mount_point,
+                qgroup_id,
+                limit,
+            } => {
+                let op = InternalOp::ChangeQuota {
+                    mount_point,
+                    qgroup_id,
+                    limit,
+                };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::QuotaChanged(Ok(()))
+                    } else {
+                        Message::QuotaChanged(Err(result.message))
+                    }
+                });
+            }
+
+            crate::app::Command::CreateSubvolume {
+                fs_uuid,
+                fs_mount,
+                name,
+                mount_point,
+                quota,
+                compress,
+            } => {
+                let op = InternalOp::CreateSubvolume {
+                    fs_uuid,
+                    fs_mount,
+                    name,
+                    mount_point,
+                    quota,
+                    compress,
+                };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::SubvolCreated(Ok(()))
+                    } else {
+                        Message::SubvolCreated(Err(result.message))
+                    }
+                });
+            }
+
+            crate::app::Command::RemoveSubvolume {
+                mount_point,
+                subvol_name,
+            } => {
+                let op = InternalOp::RemoveSubvolume {
+                    mount_point,
+                    subvol_name,
+                };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::SubvolRemoved(Ok(()))
+                    } else {
+                        Message::SubvolRemoved(Err(result.message))
+                    }
+                });
+            }
+
+            crate::app::Command::CreateSnapshot {
+                source_mount,
+                fs_mount,
+                snapshot_name,
+            } => {
+                let op = InternalOp::CreateSnapshot {
+                    source_mount,
+                    fs_mount,
+                    snapshot_name,
+                };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::SnapshotCreated(Ok(result.data.unwrap_or_default()))
+                    } else {
+                        Message::SnapshotCreated(Err(result.message))
+                    }
+                });
+            }
+
+            crate::app::Command::DeleteSnapshot {
+                fs_mount,
+                snapshot_name,
+            } => {
+                let op = InternalOp::DeleteSnapshot {
+                    fs_mount,
+                    snapshot_name,
+                };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::SnapshotDeleted(Ok(()))
+                    } else {
+                        Message::SnapshotDeleted(Err(result.message))
+                    }
+                });
+            }
+
+            crate::app::Command::StartScrub {
+                mount_point,
+                fs_uuid: _,
+            } => {
+                let op = InternalOp::StartScrub { mount_point };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::ScrubStarted(Ok(()))
+                    } else {
+                        Message::ScrubStarted(Err(result.message))
+                    }
+                });
+            }
+
+            // Read-only data commands — Phase 3+ implementations.
+            crate::app::Command::LoadSnapshots { .. } => {}
+            crate::app::Command::LoadCompStats { .. } => {}
+            crate::app::Command::LoadScrubStatus { .. } => {}
+            crate::app::Command::LoadDeviceStats { .. } => {}
         }
+    }
+
+    /// Spawn a task that runs `op` via `PrivilegeGate`, then maps the `OpResult`
+    /// to a `Message` using `to_msg` and sends it on the channel.
+    fn spawn_privileged<F>(&self, op: InternalOp, to_msg: F)
+    where
+        F: FnOnce(crate::privilege::OpResult) -> Message + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let fstab_path = self.config.fstab_path.clone();
+
+        tokio::spawn(async move {
+            let msg = if PrivilegeGate::is_root() {
+                // Already root (e.g. running entire app as root): execute directly.
+                let result = PrivilegeGate::execute_op(op, &fstab_path);
+                to_msg(result)
+            } else {
+                match PrivilegeGate::run_privileged(op, &fstab_path).await {
+                    Ok(result) => to_msg(result),
+                    Err(e) => {
+                        // Convert PrivilegeError to a failure OpResult.
+                        to_msg(crate::privilege::OpResult {
+                            success: false,
+                            message: e.to_string(),
+                            data: None,
+                        })
+                    }
+                }
+            };
+            let _ = tx.send(msg).await;
+        });
     }
 
     fn spawn_load_data(&self) {

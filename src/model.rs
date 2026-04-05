@@ -101,19 +101,3 @@ pub struct CompStats {
     pub compression_ratio: f64,
     pub compression_type: String,
 }
-
-/// A parsed line from /etc/fstab.
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // Used by Phase 2 FstabEditor.
-pub struct FstabEntry {
-    pub device: String,
-    pub mount_point: String,
-    pub fs_type: String,
-    pub options: String,
-    pub dump: u32,
-    pub pass: u32,
-    /// Original raw line text (preserves formatting).
-    pub raw_line: String,
-    /// Whether this entry is commented out.
-    pub is_commented: bool,
-}

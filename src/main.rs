@@ -25,7 +25,9 @@ use tokio::time;
 mod app;
 mod btrfs;
 mod config;
+mod fstab;
 mod model;
+mod privilege;
 mod screens;
 
 use app::{AppState, Command, Message};
@@ -40,10 +42,18 @@ async fn main() -> Result<()> {
     color_eyre::install()?;
 
     // --- Argument parsing ---------------------------------------------------
-    // Collect all args and handle them. Each recognised flag either exits the
-    // process or is validated; unrecognised flags abort with an error.
-    for arg in std::env::args().skip(1) {
-        handle_arg(&arg)?;
+    // Check for --internal-op *before* anything else: it must run without TUI
+    // init, as it executes inside the sudo child process (already root).
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a.starts_with("--internal-op")) {
+        privilege::PrivilegeGate::handle_internal_op(&args);
+        // handle_internal_op() never returns (it calls process::exit).
+    }
+
+    // Handle remaining flags. Each recognised flag either exits the process
+    // or is validated; unrecognised flags abort with an error.
+    for arg in args.iter().skip(1) {
+        handle_arg(arg)?;
     }
 
     // --- Configuration ------------------------------------------------------
@@ -201,11 +211,9 @@ fn handle_arg(arg: &str) -> Result<()> {
             print_help();
             std::process::exit(0);
         }
-        other if other.starts_with("--internal-op") => {
-            // Phase 2: PrivilegeGate::handle_internal_op() goes here.
-            eprintln!("--internal-op is not yet implemented (Phase 2)");
-            std::process::exit(1);
-        }
+        // --internal-op and --internal-fstab are handled before TUI init in main().
+        other if other.starts_with("--internal-op") => Ok(()),
+        other if other.starts_with("--internal-fstab") => Ok(()),
         other => Err(color_eyre::eyre::eyre!(
             "Unknown argument: {other}\nRun with --help for usage."
         )),
