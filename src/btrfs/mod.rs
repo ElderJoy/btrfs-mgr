@@ -212,21 +212,16 @@ impl BtrfsRunner {
 
         tokio::spawn(async move {
             let msg = if PrivilegeGate::is_root() {
-                // Already root (e.g. running entire app as root): execute directly.
+                // Already root (e.g. running via `sudo btrfs-mgr`): execute directly.
                 let result = PrivilegeGate::execute_op(op, &fstab_path);
                 to_msg(result)
             } else {
-                match PrivilegeGate::run_privileged(op, &fstab_path).await {
-                    Ok(result) => to_msg(result),
-                    Err(e) => {
-                        // Convert PrivilegeError to a failure OpResult.
-                        to_msg(crate::privilege::OpResult {
-                            success: false,
-                            message: e.to_string(),
-                            data: None,
-                        })
-                    }
-                }
+                // Not root — cannot perform privileged operations.
+                to_msg(crate::privilege::OpResult {
+                    success: false,
+                    message: "This operation requires root. Run: sudo btrfs-mgr".to_owned(),
+                    data: None,
+                })
             };
             let _ = tx.send(msg).await;
         });

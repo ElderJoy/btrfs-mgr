@@ -14,10 +14,10 @@ Interactive TUI application for managing btrfs subvolumes with quotas on a multi
 | arch_review_triggered | true |
 | arch_review_result | Approved with conditions |
 | impl_phase_count | 5 |
-| code_review | doc/10_phase_2_code_review.md |
+| code_review | doc/14_phase_3_code_review.md |
 | code_review_conclusion | Requires rework → fixes applied |
-| feature_doc | null |
-| commit_prepared | false |
+| feature_doc | doc/15_phase_3_feature_doc.md |
+| commit_prepared | true |
 
 ## Arch Review Conditions (must be addressed in implementation)
 
@@ -38,6 +38,10 @@ Interactive TUI application for managing btrfs subvolumes with quotas on a multi
 | 08 | Phase 2 Implementation | Complete → fixes applied | 8/10 | doc/08_phase_2_implementation_report.md |
 | 09 | Phase 2 Testing | Complete | 211 tests pass | doc/09_phase_2_testing_report.md |
 | 10 | Phase 2 Code Review | Complete → fixes applied | Approved | doc/10_phase_2_code_review.md |
+| 12 | Phase 3 Implementation | Complete → fixes applied | 9/10 | doc/12_phase_3_implementation_report.md |
+| 13 | Phase 3 Testing | Complete | 340 tests pass | doc/13_phase_3_testing_report.md |
+| 14 | Phase 3 Code Review | Complete → fixes applied | Approved | doc/14_phase_3_code_review.md |
+| 15 | Phase 3 Feature Doc | Complete | — | doc/15_phase_3_feature_doc.md |
 
 ## Code Review Fixes Applied (Phase 1)
 
@@ -56,3 +60,12 @@ Interactive TUI application for managing btrfs subvolumes with quotas on a multi
 - **Major #2 (M2) FIXED**: Removed dead `detect_format_for_entry` + `format_entry` computation in `add_entry`; now just pushes the entry directly
 - **Major #3 (M3) FIXED**: Removed duplicate `FstabEntry` from `model.rs` (was dead code)
 - **Minor #5 (m5) FIXED**: `find_by_uuid` now uses exact `UUID=<value>` match instead of substring
+
+## Code Review Fixes Applied (Phase 3)
+
+- **Critical #1 FIXED**: SetQuotaBelowUsage confirmation now reachable — second Enter on same below-usage input acts as confirmation instead of infinite re-trigger
+- **Major #1 FIXED**: Empty PathBuf fallback replaced with error message when filesystem UUID not found (SetQuotaBelowUsage and DeleteSnapshot confirm paths)
+- **Major #2 FIXED**: Down/Up clones in create_subvol::handle_key moved inside step check to avoid unnecessary clone on non-TargetFilesystem steps
+- **Major #3 FIXED**: Extracted render_status_bar into screens/mod.rs shared function, removed 3 duplicate copies
+- **Major #4 FIXED**: Updated stale #[allow(dead_code)] annotations — narrowed to specific Phase 4-5 variants instead of blanket suppression on entire enums
+- **Minor #5 FIXED**: Removed unnecessary .clone() on CreateWizardStep (fieldless enum, Copy is sufficient)

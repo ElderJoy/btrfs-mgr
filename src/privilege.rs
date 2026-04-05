@@ -31,6 +31,7 @@ use crate::fstab::{validate_mount_path, validate_subvol_name, validate_uuid, Fst
 
 /// Errors that can occur in privilege escalation or privileged operations.
 #[derive(Debug, thiserror::Error)]
+#[allow(dead_code)] // Kept for future sudo re-exec support
 pub enum PrivilegeError {
     #[error("sudo authentication failed")]
     AuthFailed,
@@ -318,6 +319,7 @@ fn execute_rollback(actions: Vec<RollbackAction>) {
 ///
 /// Created before spawning sudo so that any panic or early return still
 /// restores the terminal to a usable state.
+#[allow(dead_code)] // Kept for future sudo re-exec support
 struct TerminalGuard {
     restored: bool,
 }
@@ -386,6 +388,7 @@ impl PrivilegeGate {
     /// The sudo child process is placed in a new process group so that
     /// SIGINT (Ctrl+C during password prompt) reaches the child but not
     /// the parent TUI process.
+    #[allow(dead_code)] // Kept for future sudo re-exec support
     pub async fn run_privileged(
         op: InternalOp,
         fstab_path: &Path,
@@ -747,7 +750,17 @@ fn execute_create_subvolume(
         mount_point: mount_point.to_string_lossy().into_owned(),
     });
 
-    // Step 6: Mount via fstab.
+    // Step 6: Create mount point directory and mount via fstab.
+    if !mount_point.exists() {
+        if let Err(e) = std::fs::create_dir_all(mount_point) {
+            execute_rollback(rollback);
+            return OpResult::err(format!(
+                "failed to create mount point {}: {e}",
+                mount_point.display()
+            ));
+        }
+        rollback.push(RollbackAction::RemoveDir(mount_point.to_owned()));
+    }
     let mount_result = run_cmd("mount", &[mount_point.as_os_str()]);
     if let Err(e) = mount_result {
         execute_rollback(rollback);

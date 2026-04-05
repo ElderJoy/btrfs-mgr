@@ -5,7 +5,10 @@ use ratatui::{layout::Rect, Frame};
 
 use crate::app::{AppState, Message};
 
+pub mod change_quota;
+pub mod create_subvol;
 pub mod dashboard;
+pub mod remove_subvol;
 
 /// All screens in the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,7 +31,10 @@ pub enum Screen {
 pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
     match state.active_screen {
         Screen::Dashboard => dashboard::render(state, frame, area),
-        // All other screens are implemented in later phases.
+        Screen::ChangeQuota => change_quota::render(state, frame, area),
+        Screen::CreateSubvolume => create_subvol::render(state, frame, area),
+        Screen::RemoveSubvolume => remove_subvol::render(state, frame, area),
+        // Remaining screens are implemented in later phases.
         _ => render_placeholder(state.active_screen, frame, area),
     }
 }
@@ -39,20 +45,59 @@ pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
 pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
     match state.active_screen {
         Screen::Dashboard => dashboard::handle_key(state, key),
+        Screen::ChangeQuota => change_quota::handle_key(state, key),
+        Screen::CreateSubvolume => create_subvol::handle_key(state, key),
+        Screen::RemoveSubvolume => remove_subvol::handle_key(state, key),
         _ => None,
     }
+}
+
+/// Shared status bar: shows error (red) or status (yellow) message from AppState.
+pub fn render_status_bar(state: &AppState, frame: &mut Frame, area: Rect) {
+    use ratatui::{
+        style::{Color, Modifier, Style},
+        text::{Line, Span},
+        widgets::Paragraph,
+    };
+
+    let (text, style) = if let Some(err) = &state.error_message {
+        let spans = vec![
+            Span::styled(
+                " ERROR ",
+                Style::default()
+                    .bg(Color::Red)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(err.as_str(), Style::default().fg(Color::Red)),
+        ];
+        (Line::from(spans), Style::default())
+    } else if let Some(status) = &state.status_message {
+        let spans = vec![
+            Span::styled(" ● ", Style::default().fg(Color::Yellow)),
+            Span::styled(status.as_str(), Style::default().fg(Color::Yellow)),
+        ];
+        (Line::from(spans), Style::default())
+    } else {
+        (Line::from(""), Style::default())
+    };
+
+    frame.render_widget(Paragraph::new(text).style(style), area);
 }
 
 fn render_placeholder(screen: Screen, frame: &mut Frame, area: Rect) {
     use ratatui::widgets::Paragraph;
     let name = match screen {
-        Screen::ChangeQuota => "Change Quota",
-        Screen::CreateSubvolume => "Create Subvolume",
-        Screen::RemoveSubvolume => "Remove Subvolume",
         Screen::Snapshots => "Snapshots",
         Screen::Compression => "Compression Stats",
         Screen::Health => "Health",
-        Screen::Dashboard => unreachable!("dashboard handled above"),
+        Screen::Dashboard
+        | Screen::ChangeQuota
+        | Screen::CreateSubvolume
+        | Screen::RemoveSubvolume => {
+            unreachable!("screen {screen:?} has a dedicated renderer")
+        }
     };
     let text = format!("{name} screen — coming in a later phase");
     frame.render_widget(Paragraph::new(text), area);

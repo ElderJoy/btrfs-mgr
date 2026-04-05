@@ -20,7 +20,6 @@ use crate::screens::Screen;
 
 /// Central application state, owned by the event loop.
 #[derive(Debug)]
-#[allow(dead_code)] // Fields used in Phase 2+ screens.
 pub struct AppState {
     pub active_screen: Screen,
     pub previous_screen: Option<Screen>,
@@ -87,7 +86,6 @@ impl AppState {
 
 /// State for the multi-step subvolume creation wizard (FR-3).
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // Used in Phase 3 create-subvolume screen.
 pub struct CreateWizardState {
     pub step: CreateWizardStep,
     pub name: String,
@@ -100,7 +98,6 @@ pub struct CreateWizardState {
 
 /// Steps in the subvolume creation wizard.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)] // Used in Phase 3 create-subvolume screen.
 pub enum CreateWizardStep {
     #[default]
     Name,
@@ -113,7 +110,7 @@ pub enum CreateWizardStep {
 
 /// Actions that require explicit user confirmation before execution.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Used in Phase 3+ confirmation dialogs.
+#[allow(dead_code)] // Phase 4: DeleteSnapshot variant and some fields (fs_uuid, current_usage, exclusive_bytes)
 pub enum ConfirmAction {
     RemoveSubvolume {
         fs_uuid: String,
@@ -149,7 +146,7 @@ pub enum NavDirection {
 
 /// All messages that flow through the TEA update loop.
 #[derive(Debug)]
-#[allow(dead_code)] // Many variants are sent only in Phase 2+ background tasks.
+#[allow(dead_code)] // Phase 4-5 variants: SnapshotsLoaded, CompStatsLoaded, ScrubStatusLoaded, DeviceStatsLoaded, ClearError, ClearStatus
 pub enum Message {
     // -- Input events --
     KeyPress(KeyEvent),
@@ -189,6 +186,20 @@ pub enum Message {
     Confirm(bool),
     ClearError,
     ClearStatus,
+
+    // -- Quota screen --
+    /// Update the quota text input field.
+    QuotaInputChanged(String),
+    /// Attempt to submit the quota change from the current input.
+    QuotaSubmit,
+
+    // -- Create-subvolume wizard --
+    /// Advance to the next wizard step (validated).
+    WizardNext,
+    /// Go back one wizard step (or exit the wizard).
+    WizardBack,
+    /// Update wizard state in response to character input.
+    WizardInput(CreateWizardState),
 }
 
 // ---------------------------------------------------------------------------
@@ -197,7 +208,7 @@ pub enum Message {
 
 /// Side effects returned by [`update`] to be executed by the event loop.
 #[derive(Debug)]
-#[allow(dead_code)] // Many variants are returned only in Phase 2+ operations.
+#[allow(dead_code)] // Phase 4-5 variants: Batch, LoadSnapshots, LoadCompStats, LoadScrubStatus, LoadDeviceStats, CreateSnapshot, StartScrub
 pub enum Command {
     /// No side effect.
     None,
@@ -262,6 +273,29 @@ pub enum Command {
 // ---------------------------------------------------------------------------
 // Update function
 // ---------------------------------------------------------------------------
+
+/// Format a byte count as a compact human-readable size string for input pre-population.
+///
+/// Uses the largest unit where the value is a whole number, to produce
+/// clean strings like "500G" rather than "512000.0M".
+fn format_limit_bytes(bytes: u64) -> String {
+    const TIB: u64 = 1u64 << 40;
+    const GIB: u64 = 1u64 << 30;
+    const MIB: u64 = 1u64 << 20;
+    const KIB: u64 = 1u64 << 10;
+
+    if bytes >= TIB && bytes.is_multiple_of(TIB) {
+        format!("{}T", bytes / TIB)
+    } else if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{}G", bytes / GIB)
+    } else if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{}M", bytes / MIB)
+    } else if bytes >= KIB && bytes.is_multiple_of(KIB) {
+        format!("{}K", bytes / KIB)
+    } else {
+        format!("{bytes}")
+    }
+}
 
 /// TEA update function: processes a message and returns a command to execute.
 pub fn update(state: &mut AppState, msg: Message) -> Command {
@@ -354,8 +388,59 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
         }
 
         Message::ChangeScreen(screen) => {
+            // Block privileged screens when not running as root.
+            #[cfg(not(test))]
+            if matches!(
+                screen,
+                crate::screens::Screen::ChangeQuota
+                    | crate::screens::Screen::CreateSubvolume
+                    | crate::screens::Screen::RemoveSubvolume
+            ) && !crate::privilege::PrivilegeGate::is_root()
+            {
+                state.error_message =
+                    Some("This operation requires root. Run: sudo btrfs-mgr".to_owned());
+                return Command::None;
+            }
+
             state.previous_screen = Some(state.active_screen);
             state.active_screen = screen;
+            // Screen-specific initialization on entry.
+            match screen {
+                crate::screens::Screen::ChangeQuota => {
+                    // Clear the input field and pre-populate with current limit if set.
+                    let current_limit_str = state
+                        .selected_fs()
+                        .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                        .and_then(|sv| sv.quota.max_referenced)
+                        .map(format_limit_bytes)
+                        .unwrap_or_default();
+                    state.quota_input = current_limit_str;
+                    state.error_message = None;
+                }
+                crate::screens::Screen::CreateSubvolume => {
+                    state.create_wizard = CreateWizardState::default();
+                    state.error_message = None;
+                }
+                crate::screens::Screen::RemoveSubvolume => {
+                    // Pre-load the ConfirmAction with the selected subvolume details.
+                    let action = state.selected_fs().and_then(|fs| {
+                        fs.subvolumes.get(state.selected_sv_idx).map(|sv| {
+                            ConfirmAction::RemoveSubvolume {
+                                fs_uuid: fs.uuid.clone(),
+                                subvol_name: sv.name.clone(),
+                                mount_point: sv
+                                    .mount_point
+                                    .clone()
+                                    .unwrap_or_else(|| std::path::PathBuf::from(&sv.path)),
+                                usage_bytes: sv.quota.referenced,
+                            }
+                        })
+                    });
+                    state.confirm_action = action;
+                    state.error_message = None;
+                }
+                _ => {}
+            }
             Command::None
         }
 
@@ -435,36 +520,39 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
             match result {
                 Ok(()) => {
                     state.status_message = Some("Quota updated successfully.".to_owned());
+                    Command::LoadData
                 }
                 Err(err) => {
                     state.error_message = Some(format!("Quota change failed: {err}"));
+                    Command::None
                 }
             }
-            Command::LoadData
         }
 
         Message::SubvolCreated(result) => {
             match result {
                 Ok(()) => {
                     state.status_message = Some("Subvolume created successfully.".to_owned());
+                    Command::LoadData
                 }
                 Err(err) => {
                     state.error_message = Some(format!("Create subvolume failed: {err}"));
+                    Command::None
                 }
             }
-            Command::LoadData
         }
 
         Message::SubvolRemoved(result) => {
             match result {
                 Ok(()) => {
                     state.status_message = Some("Subvolume removed.".to_owned());
+                    Command::LoadData
                 }
                 Err(err) => {
                     state.error_message = Some(format!("Remove subvolume failed: {err}"));
+                    Command::None
                 }
             }
-            Command::LoadData
         }
 
         Message::SnapshotCreated(result) => {
@@ -503,9 +591,313 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
             Command::None
         }
 
-        Message::Confirm(_confirmed) => {
-            // Phase 3+: handle confirmation dialogs.
-            state.confirm_action = None;
+        Message::Confirm(confirmed) => {
+            let action = state.confirm_action.take();
+            if !confirmed {
+                // User cancelled — go back without executing anything.
+                return Command::None;
+            }
+            match action {
+                Some(ConfirmAction::RemoveSubvolume {
+                    mount_point,
+                    subvol_name,
+                    ..
+                }) => {
+                    state.status_message = Some("Removing subvolume…".to_owned());
+                    state.active_screen = crate::screens::Screen::Dashboard;
+                    Command::RemoveSubvolume {
+                        mount_point,
+                        subvol_name,
+                    }
+                }
+                Some(ConfirmAction::SetQuotaBelowUsage {
+                    fs_uuid,
+                    qgroup_id,
+                    new_limit,
+                    ..
+                }) => {
+                    // Look up the filesystem mount point from the uuid.
+                    let mount_point = match state
+                        .filesystems
+                        .iter()
+                        .find(|fs| fs.uuid == fs_uuid)
+                    {
+                        Some(fs) => fs.any_mount_point.clone(),
+                        None => {
+                            state.error_message =
+                                Some(format!("Filesystem {fs_uuid} no longer found"));
+                            state.active_screen = crate::screens::Screen::Dashboard;
+                            return Command::None;
+                        }
+                    };
+                    state.status_message = Some("Changing quota…".to_owned());
+                    state.active_screen = crate::screens::Screen::Dashboard;
+                    Command::ChangeQuota {
+                        mount_point,
+                        qgroup_id,
+                        limit: Some(new_limit),
+                    }
+                }
+                Some(ConfirmAction::DeleteSnapshot {
+                    fs_uuid,
+                    snapshot_name,
+                    ..
+                }) => {
+                    // Phase 4 will complete this path; snapshot FS mount is
+                    // looked up from `state.filesystems` at confirm time.
+                    let fs_mount = match state
+                        .filesystems
+                        .iter()
+                        .find(|fs| fs.uuid == fs_uuid)
+                    {
+                        Some(fs) => PathBuf::from(&fs.device_path),
+                        None => {
+                            state.error_message =
+                                Some(format!("Filesystem {fs_uuid} no longer found"));
+                            state.active_screen = crate::screens::Screen::Dashboard;
+                            return Command::None;
+                        }
+                    };
+                    state.status_message = Some("Deleting snapshot…".to_owned());
+                    state.active_screen = crate::screens::Screen::Dashboard;
+                    Command::DeleteSnapshot {
+                        fs_mount,
+                        snapshot_name,
+                    }
+                }
+                None => Command::None,
+            }
+        }
+
+        // ----------------------------------------------------------------
+        // Quota screen messages
+        // ----------------------------------------------------------------
+        Message::QuotaInputChanged(input) => {
+            state.quota_input = input;
+            state.error_message = None;
+            Command::None
+        }
+
+        Message::QuotaSubmit => {
+            use crate::screens::change_quota::parse_size;
+
+            // Determine the subvolume being edited.
+            let Some(fs) = state.selected_fs() else {
+                state.error_message = Some("No filesystem selected.".to_owned());
+                return Command::None;
+            };
+            let Some(sv) = fs.subvolumes.get(state.selected_sv_idx) else {
+                state.error_message = Some("No subvolume selected.".to_owned());
+                return Command::None;
+            };
+
+            // Empty input means "remove limit".
+            let (limit, qgroup_id, mount_point, fs_uuid) = if state.quota_input.is_empty() {
+                (
+                    None,
+                    sv.quota.qgroup_id.clone(),
+                    fs.any_mount_point.clone(),
+                    fs.uuid.clone(),
+                )
+            } else {
+                match parse_size(&state.quota_input) {
+                    Ok(bytes) => (
+                        Some(bytes),
+                        sv.quota.qgroup_id.clone(),
+                        fs.any_mount_point.clone(),
+                        fs.uuid.clone(),
+                    ),
+                    Err(e) => {
+                        state.error_message = Some(format!("Invalid size: {e}"));
+                        return Command::None;
+                    }
+                }
+            };
+
+            // If the new limit is below current usage, require extra confirmation.
+            // On the first Enter, set the confirm_action and show the warning.
+            // On the second Enter (confirm_action already matches), proceed.
+            if let Some(new_limit) = limit {
+                if sv.quota.referenced > 0 && new_limit < sv.quota.referenced {
+                    if let Some(ConfirmAction::SetQuotaBelowUsage {
+                        new_limit: pending_limit,
+                        ..
+                    }) = &state.confirm_action
+                    {
+                        if *pending_limit == new_limit {
+                            // Second Enter — user confirmed. Fall through to execute.
+                            state.confirm_action = None;
+                        }
+                    } else {
+                        state.confirm_action = Some(ConfirmAction::SetQuotaBelowUsage {
+                            fs_uuid,
+                            qgroup_id,
+                            current_usage: sv.quota.referenced,
+                            new_limit,
+                        });
+                        // Stay on the quota screen; the warning is now visible.
+                        return Command::None;
+                    }
+                }
+            }
+
+            // Normal case: execute immediately.
+            state.status_message = Some("Changing quota…".to_owned());
+            state.active_screen = crate::screens::Screen::Dashboard;
+            Command::ChangeQuota {
+                mount_point,
+                qgroup_id,
+                limit,
+            }
+        }
+
+        // ----------------------------------------------------------------
+        // Create-subvolume wizard messages
+        // ----------------------------------------------------------------
+        Message::WizardInput(wiz) => {
+            state.create_wizard = wiz;
+            Command::None
+        }
+
+        Message::WizardBack => {
+            match state.create_wizard.step {
+                CreateWizardStep::Name => {
+                    // Exit the wizard entirely.
+                    state.create_wizard = CreateWizardState::default();
+                    return update(state, Message::GoBack);
+                }
+                CreateWizardStep::MountPoint => {
+                    state.create_wizard.step = CreateWizardStep::Name;
+                }
+                CreateWizardStep::Quota => {
+                    state.create_wizard.step = CreateWizardStep::MountPoint;
+                }
+                CreateWizardStep::TargetFilesystem => {
+                    state.create_wizard.step = CreateWizardStep::Quota;
+                }
+                CreateWizardStep::Compression => {
+                    state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+                }
+                CreateWizardStep::Confirm => {
+                    state.create_wizard.step = CreateWizardStep::Compression;
+                }
+            }
+            state.create_wizard.error = None;
+            Command::None
+        }
+
+        Message::WizardNext => {
+            use crate::screens::change_quota::parse_size;
+
+            match state.create_wizard.step {
+                CreateWizardStep::Name => {
+                    let name = state.create_wizard.name.clone();
+                    if name.is_empty() {
+                        state.create_wizard.error = Some("Subvolume name is required.".to_owned());
+                        return Command::None;
+                    }
+                    if name.contains('/') {
+                        state.create_wizard.error = Some("Name must not contain '/'.".to_owned());
+                        return Command::None;
+                    }
+                    state.create_wizard.error = None;
+                    state.create_wizard.step = CreateWizardStep::MountPoint;
+                }
+                CreateWizardStep::MountPoint => {
+                    let mp = state.create_wizard.mount_point.clone();
+                    if mp.is_empty() {
+                        state.create_wizard.error = Some("Mount point is required.".to_owned());
+                        return Command::None;
+                    }
+                    if !mp.starts_with('/') {
+                        state.create_wizard.error =
+                            Some("Mount point must be an absolute path.".to_owned());
+                        return Command::None;
+                    }
+                    state.create_wizard.error = None;
+                    state.create_wizard.step = CreateWizardStep::Quota;
+                }
+                CreateWizardStep::Quota => {
+                    let quota = state.create_wizard.quota.clone();
+                    if !quota.is_empty() {
+                        if let Err(e) = parse_size(&quota) {
+                            state.create_wizard.error = Some(format!("Invalid quota: {e}"));
+                            return Command::None;
+                        }
+                    }
+                    state.create_wizard.error = None;
+                    state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+                    // Default to the currently selected filesystem.
+                    state.create_wizard.target_fs_idx = state.selected_fs_idx;
+                }
+                CreateWizardStep::TargetFilesystem => {
+                    if state.filesystems.is_empty() {
+                        state.create_wizard.error = Some("No filesystems available.".to_owned());
+                        return Command::None;
+                    }
+                    state.create_wizard.error = None;
+                    state.create_wizard.step = CreateWizardStep::Compression;
+                    // Default compression: inherit from selected filesystem if any
+                    // subvolume uses compression, otherwise default off.
+                    if state.create_wizard.compress.is_none() {
+                        let target_idx = state.create_wizard.target_fs_idx;
+                        let any_compressed = state
+                            .filesystems
+                            .get(target_idx)
+                            .map(|fs| {
+                                fs.subvolumes
+                                    .iter()
+                                    .any(|sv| sv.compress.as_deref().is_some_and(|c| c != "off"))
+                            })
+                            .unwrap_or(false);
+                        state.create_wizard.compress = Some(any_compressed);
+                    }
+                }
+                CreateWizardStep::Compression => {
+                    if state.create_wizard.compress.is_none() {
+                        state.create_wizard.error =
+                            Some("Press Y or N to choose compression.".to_owned());
+                        return Command::None;
+                    }
+                    state.create_wizard.error = None;
+                    state.create_wizard.step = CreateWizardStep::Confirm;
+                }
+                CreateWizardStep::Confirm => {
+                    // Submit the creation command.
+                    let wiz = state.create_wizard.clone();
+                    let Some(fs) = state.filesystems.get(wiz.target_fs_idx) else {
+                        state.create_wizard.error = Some("Target filesystem not found.".to_owned());
+                        return Command::None;
+                    };
+
+                    let quota_bytes = if wiz.quota.is_empty() {
+                        None
+                    } else {
+                        match parse_size(&wiz.quota) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                state.create_wizard.error = Some(format!("Invalid quota: {e}"));
+                                return Command::None;
+                            }
+                        }
+                    };
+
+                    let cmd = Command::CreateSubvolume {
+                        fs_uuid: fs.uuid.clone(),
+                        fs_mount: PathBuf::from(&fs.device_path),
+                        name: wiz.name.clone(),
+                        mount_point: std::path::PathBuf::from(&wiz.mount_point),
+                        quota: quota_bytes,
+                        compress: wiz.compress.unwrap_or(false),
+                    };
+
+                    // Reset wizard and navigate back to dashboard.
+                    state.create_wizard = CreateWizardState::default();
+                    state.status_message = Some("Creating subvolume…".to_owned());
+                    state.active_screen = crate::screens::Screen::Dashboard;
+                    return cmd;
+                }
+            }
             Command::None
         }
     }
@@ -866,7 +1258,7 @@ mod tests {
             Message::QuotaChanged(Err("permission denied".to_owned())),
         );
         assert!(state.error_message.is_some());
-        assert!(matches!(cmd, Command::LoadData));
+        assert!(matches!(cmd, Command::None));
     }
 
     #[test]
@@ -904,5 +1296,810 @@ mod tests {
         let cmd = update(&mut state, Message::ScrubStarted(Ok(())));
         // ScrubStarted returns Command::None, not LoadData.
         assert!(matches!(cmd, Command::None));
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers shared by Phase 3 tests
+    // -----------------------------------------------------------------------
+
+    fn make_subvolume(name: &str, qgroup_id: &str, referenced: u64, max_referenced: Option<u64>, compress: Option<&str>, mount_point: Option<PathBuf>) -> crate::model::Subvolume {
+        use crate::model::{QuotaInfo, Subvolume};
+        Subvolume {
+            id: 256,
+            name: name.to_owned(),
+            path: name.to_owned(),
+            mount_point,
+            is_mounted: false,
+            is_snapshot: false,
+            is_readonly: false,
+            parent_uuid: None,
+            uuid: format!("sv-{name}"),
+            generation: 1,
+            quota: QuotaInfo {
+                qgroup_id: qgroup_id.to_owned(),
+                referenced,
+                exclusive: 0,
+                max_referenced,
+                max_exclusive: None,
+            },
+            compress: compress.map(str::to_owned),
+            fs_uuid: "uuid-x".to_owned(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // format_limit_bytes (tested indirectly via ChangeScreen(ChangeQuota))
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_format_limit_bytes_round_trip_exact_gib() {
+        // 500 GiB is a multiple of GiB — should format as "500G" and parse back.
+        let bytes = 500u64 * (1u64 << 30);
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        // format_limit_bytes(500 * GiB) should produce "500G".
+        assert_eq!(state.quota_input, "500G");
+    }
+
+    #[test]
+    fn test_format_limit_bytes_round_trip_exact_tib() {
+        let bytes = 2u64 * (1u64 << 40);
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        assert_eq!(state.quota_input, "2T");
+    }
+
+    #[test]
+    fn test_format_limit_bytes_round_trip_exact_mib() {
+        let bytes = 256u64 * (1u64 << 20);
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        assert_eq!(state.quota_input, "256M");
+    }
+
+    #[test]
+    fn test_format_limit_bytes_non_multiple_uses_byte_representation() {
+        // 1025 bytes is not a multiple of KiB — should format as "1025".
+        let bytes = 1025u64;
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        assert_eq!(state.quota_input, "1025");
+    }
+
+    #[test]
+    fn test_format_limit_bytes_exact_kib() {
+        let bytes = 512u64 * 1024;
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        assert_eq!(state.quota_input, "512K");
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — ChangeScreen(ChangeQuota) pre-population
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_change_screen_quota_prepopulates_with_current_limit() {
+        let limit_bytes = 100u64 * (1u64 << 30); // 100 GiB
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, Some(limit_bytes), None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        assert!(!state.quota_input.is_empty(), "quota_input should be pre-populated");
+        // The pre-populated string must round-trip back to the same byte count.
+        let parsed = crate::screens::change_quota::parse_size(&state.quota_input).unwrap();
+        assert_eq!(parsed, limit_bytes);
+    }
+
+    #[test]
+    fn test_update_change_screen_quota_no_limit_leaves_input_empty() {
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, None, None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        assert!(state.quota_input.is_empty());
+    }
+
+    #[test]
+    fn test_update_change_screen_quota_clears_error_message() {
+        let mut state = AppState::new(make_config());
+        state.error_message = Some("old error".to_owned());
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        assert!(state.error_message.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — ChangeScreen(CreateSubvolume)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_change_screen_create_subvol_resets_wizard() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.name = "stale-name".to_owned();
+        state.create_wizard.step = CreateWizardStep::Confirm;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::CreateSubvolume));
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Name);
+        assert!(state.create_wizard.name.is_empty());
+    }
+
+    #[test]
+    fn test_update_change_screen_create_subvol_clears_error() {
+        let mut state = AppState::new(make_config());
+        state.error_message = Some("stale".to_owned());
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::CreateSubvolume));
+        assert!(state.error_message.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — ChangeScreen(RemoveSubvolume)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_change_screen_remove_subvol_sets_confirm_action_with_subvol_details() {
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume(
+            "@home",
+            "0/256",
+            512 * 1024 * 1024,
+            None,
+            None,
+            Some(PathBuf::from("/home")),
+        );
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_fs_idx = 0;
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::RemoveSubvolume));
+        match &state.confirm_action {
+            Some(ConfirmAction::RemoveSubvolume { subvol_name, mount_point, usage_bytes, .. }) => {
+                assert_eq!(subvol_name, "@home");
+                assert_eq!(mount_point, &PathBuf::from("/home"));
+                assert_eq!(*usage_bytes, 512 * 1024 * 1024);
+            }
+            other => panic!("expected RemoveSubvolume confirm_action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_update_change_screen_remove_subvol_uses_sv_path_when_not_mounted() {
+        let mut state = AppState::new(make_config());
+        // No mount_point set on the subvolume; should fall back to sv.path.
+        let sv = make_subvolume("@data", "0/257", 0, None, None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::RemoveSubvolume));
+        match &state.confirm_action {
+            Some(ConfirmAction::RemoveSubvolume { mount_point, .. }) => {
+                assert_eq!(mount_point, &PathBuf::from("@data"));
+            }
+            other => panic!("expected RemoveSubvolume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_update_change_screen_remove_subvol_no_filesystems_sets_none() {
+        let mut state = AppState::new(make_config());
+        // state.filesystems is empty.
+        update(&mut state, Message::ChangeScreen(crate::screens::Screen::RemoveSubvolume));
+        assert!(state.confirm_action.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — QuotaInputChanged
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_quota_input_changed_updates_quota_input() {
+        let mut state = AppState::new(make_config());
+        state.quota_input = "old".to_owned();
+        update(&mut state, Message::QuotaInputChanged("500G".to_owned()));
+        assert_eq!(state.quota_input, "500G");
+    }
+
+    #[test]
+    fn test_update_quota_input_changed_clears_error_message() {
+        let mut state = AppState::new(make_config());
+        state.error_message = Some("bad input".to_owned());
+        update(&mut state, Message::QuotaInputChanged("100M".to_owned()));
+        assert!(state.error_message.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — QuotaSubmit
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_quota_submit_no_fs_sets_error_and_returns_none() {
+        let mut state = AppState::new(make_config());
+        state.quota_input = "500G".to_owned();
+        let cmd = update(&mut state, Message::QuotaSubmit);
+        assert!(matches!(cmd, Command::None));
+        assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn test_update_quota_submit_invalid_input_sets_error_and_returns_none() {
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, None, None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.quota_input = "notasize".to_owned();
+        let cmd = update(&mut state, Message::QuotaSubmit);
+        assert!(matches!(cmd, Command::None));
+        assert!(state.error_message.is_some());
+    }
+
+    #[test]
+    fn test_update_quota_submit_valid_input_returns_change_quota_and_navigates_to_dashboard() {
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, None, None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.quota_input = "500G".to_owned();
+        let cmd = update(&mut state, Message::QuotaSubmit);
+        match cmd {
+            Command::ChangeQuota { qgroup_id, limit, .. } => {
+                assert_eq!(qgroup_id, "0/256");
+                assert_eq!(limit, Some(500 * 1024 * 1024 * 1024));
+            }
+            other => panic!("expected ChangeQuota, got {other:?}"),
+        }
+        assert_eq!(state.active_screen, crate::screens::Screen::Dashboard);
+    }
+
+    #[test]
+    fn test_update_quota_submit_empty_input_removes_limit() {
+        let mut state = AppState::new(make_config());
+        let sv = make_subvolume("home", "0/256", 0, None, None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.quota_input = String::new();
+        let cmd = update(&mut state, Message::QuotaSubmit);
+        match cmd {
+            Command::ChangeQuota { limit, .. } => {
+                assert_eq!(limit, None);
+            }
+            other => panic!("expected ChangeQuota with limit=None, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_update_quota_submit_below_usage_sets_confirm_action_and_returns_none() {
+        let mut state = AppState::new(make_config());
+        // referenced = 1 GiB, new limit = 512 MiB → below usage.
+        let sv = make_subvolume("home", "0/256", 1024 * 1024 * 1024, None, None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.quota_input = "512M".to_owned();
+        let cmd = update(&mut state, Message::QuotaSubmit);
+        assert!(matches!(cmd, Command::None));
+        match &state.confirm_action {
+            Some(ConfirmAction::SetQuotaBelowUsage { new_limit, current_usage, .. }) => {
+                assert_eq!(*new_limit, 512 * 1024 * 1024);
+                assert_eq!(*current_usage, 1024 * 1024 * 1024);
+            }
+            other => panic!("expected SetQuotaBelowUsage confirm_action, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — Confirm(true/false) for RemoveSubvolume
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_confirm_true_remove_subvolume_returns_remove_command() {
+        let mut state = AppState::new(make_config());
+        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+            fs_uuid: "uuid-x".to_owned(),
+            subvol_name: "@home".to_owned(),
+            mount_point: PathBuf::from("/home"),
+            usage_bytes: 0,
+        });
+        let cmd = update(&mut state, Message::Confirm(true));
+        match cmd {
+            Command::RemoveSubvolume { mount_point, subvol_name } => {
+                assert_eq!(mount_point, PathBuf::from("/home"));
+                assert_eq!(subvol_name, "@home");
+            }
+            other => panic!("expected RemoveSubvolume command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_update_confirm_true_remove_subvolume_transitions_to_dashboard() {
+        let mut state = AppState::new(make_config());
+        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+            fs_uuid: "uuid-x".to_owned(),
+            subvol_name: "@home".to_owned(),
+            mount_point: PathBuf::from("/home"),
+            usage_bytes: 0,
+        });
+        update(&mut state, Message::Confirm(true));
+        assert_eq!(state.active_screen, crate::screens::Screen::Dashboard);
+    }
+
+    #[test]
+    fn test_update_confirm_true_clears_confirm_action() {
+        let mut state = AppState::new(make_config());
+        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+            fs_uuid: "uuid-x".to_owned(),
+            subvol_name: "@home".to_owned(),
+            mount_point: PathBuf::from("/home"),
+            usage_bytes: 0,
+        });
+        update(&mut state, Message::Confirm(true));
+        assert!(state.confirm_action.is_none());
+    }
+
+    #[test]
+    fn test_update_confirm_false_returns_none_and_clears_confirm_action() {
+        let mut state = AppState::new(make_config());
+        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+            fs_uuid: "uuid-x".to_owned(),
+            subvol_name: "@home".to_owned(),
+            mount_point: PathBuf::from("/home"),
+            usage_bytes: 0,
+        });
+        let cmd = update(&mut state, Message::Confirm(false));
+        assert!(matches!(cmd, Command::None));
+        assert!(state.confirm_action.is_none());
+    }
+
+    #[test]
+    fn test_update_confirm_true_no_action_returns_none() {
+        let mut state = AppState::new(make_config());
+        state.confirm_action = None;
+        let cmd = update(&mut state, Message::Confirm(true));
+        assert!(matches!(cmd, Command::None));
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — Confirm(true) for SetQuotaBelowUsage
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_confirm_true_set_quota_below_usage_returns_change_quota() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        state.confirm_action = Some(ConfirmAction::SetQuotaBelowUsage {
+            fs_uuid: "uuid-x".to_owned(),
+            qgroup_id: "0/256".to_owned(),
+            current_usage: 1024 * 1024 * 1024,
+            new_limit: 512 * 1024 * 1024,
+        });
+        let cmd = update(&mut state, Message::Confirm(true));
+        match cmd {
+            Command::ChangeQuota { qgroup_id, limit, mount_point } => {
+                assert_eq!(qgroup_id, "0/256");
+                assert_eq!(limit, Some(512 * 1024 * 1024));
+                assert_eq!(mount_point, PathBuf::from("/mnt"));
+            }
+            other => panic!("expected ChangeQuota, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_update_confirm_true_set_quota_below_usage_unknown_uuid_uses_empty_path() {
+        let mut state = AppState::new(make_config());
+        // No filesystems loaded — uuid won't be found.
+        state.confirm_action = Some(ConfirmAction::SetQuotaBelowUsage {
+            fs_uuid: "uuid-unknown".to_owned(),
+            qgroup_id: "0/256".to_owned(),
+            current_usage: 1024,
+            new_limit: 512,
+        });
+        let cmd = update(&mut state, Message::Confirm(true));
+        assert!(matches!(cmd, Command::None));
+        assert!(state.error_message.as_ref().unwrap().contains("no longer found"));
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — Confirm(true) for DeleteSnapshot
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_confirm_true_delete_snapshot_returns_delete_snapshot_command() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        state.confirm_action = Some(ConfirmAction::DeleteSnapshot {
+            fs_uuid: "uuid-x".to_owned(),
+            snapshot_name: "home-snap-2026".to_owned(),
+            exclusive_bytes: 0,
+        });
+        let cmd = update(&mut state, Message::Confirm(true));
+        match cmd {
+            Command::DeleteSnapshot { snapshot_name, fs_mount } => {
+                assert_eq!(snapshot_name, "home-snap-2026");
+                assert_eq!(fs_mount, PathBuf::from("/dev/sda1"));
+            }
+            other => panic!("expected DeleteSnapshot, got {other:?}"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardInput
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_input_replaces_wizard_state() {
+        let mut state = AppState::new(make_config());
+        let new_wiz = CreateWizardState {
+            name: "new-name".to_owned(),
+            step: CreateWizardStep::MountPoint,
+            ..Default::default()
+        };
+        update(&mut state, Message::WizardInput(new_wiz));
+        assert_eq!(state.create_wizard.name, "new-name");
+        assert_eq!(state.create_wizard.step, CreateWizardStep::MountPoint);
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardBack
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_back_from_name_exits_wizard_and_goes_back() {
+        let mut state = AppState::new(make_config());
+        state.active_screen = crate::screens::Screen::CreateSubvolume;
+        state.previous_screen = Some(crate::screens::Screen::Dashboard);
+        state.create_wizard.step = CreateWizardStep::Name;
+        update(&mut state, Message::WizardBack);
+        assert_eq!(state.active_screen, crate::screens::Screen::Dashboard);
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Name); // reset
+    }
+
+    #[test]
+    fn test_update_wizard_back_from_mount_point_goes_to_name() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::MountPoint;
+        update(&mut state, Message::WizardBack);
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Name);
+    }
+
+    #[test]
+    fn test_update_wizard_back_from_quota_goes_to_mount_point() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Quota;
+        update(&mut state, Message::WizardBack);
+        assert_eq!(state.create_wizard.step, CreateWizardStep::MountPoint);
+    }
+
+    #[test]
+    fn test_update_wizard_back_from_target_fs_goes_to_quota() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+        update(&mut state, Message::WizardBack);
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Quota);
+    }
+
+    #[test]
+    fn test_update_wizard_back_from_compression_goes_to_target_fs() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Compression;
+        update(&mut state, Message::WizardBack);
+        assert_eq!(state.create_wizard.step, CreateWizardStep::TargetFilesystem);
+    }
+
+    #[test]
+    fn test_update_wizard_back_from_confirm_goes_to_compression() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Confirm;
+        update(&mut state, Message::WizardBack);
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Compression);
+    }
+
+    #[test]
+    fn test_update_wizard_back_clears_error() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::MountPoint;
+        state.create_wizard.error = Some("prev error".to_owned());
+        update(&mut state, Message::WizardBack);
+        assert!(state.create_wizard.error.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardNext: Name step validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_next_name_empty_sets_error_and_stays() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Name;
+        state.create_wizard.name = String::new();
+        let cmd = update(&mut state, Message::WizardNext);
+        assert!(matches!(cmd, Command::None));
+        assert!(state.create_wizard.error.is_some());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Name);
+    }
+
+    #[test]
+    fn test_update_wizard_next_name_with_slash_sets_error_and_stays() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Name;
+        state.create_wizard.name = "home/sub".to_owned();
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_some());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Name);
+    }
+
+    #[test]
+    fn test_update_wizard_next_name_valid_advances_to_mount_point() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Name;
+        state.create_wizard.name = "@home".to_owned();
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_none());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::MountPoint);
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardNext: MountPoint step validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_next_mount_point_empty_sets_error() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::MountPoint;
+        state.create_wizard.mount_point = String::new();
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_some());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::MountPoint);
+    }
+
+    #[test]
+    fn test_update_wizard_next_mount_point_not_absolute_sets_error() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::MountPoint;
+        state.create_wizard.mount_point = "home/user".to_owned();
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_some());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::MountPoint);
+    }
+
+    #[test]
+    fn test_update_wizard_next_mount_point_valid_advances_to_quota() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::MountPoint;
+        state.create_wizard.mount_point = "/home/user".to_owned();
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_none());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Quota);
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardNext: Quota step validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_next_quota_empty_advances_no_error() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Quota;
+        state.create_wizard.quota = String::new();
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_none());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::TargetFilesystem);
+    }
+
+    #[test]
+    fn test_update_wizard_next_quota_invalid_sets_error() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Quota;
+        state.create_wizard.quota = "notasize".to_owned();
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_some());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Quota);
+    }
+
+    #[test]
+    fn test_update_wizard_next_quota_valid_advances_to_target_fs() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Quota;
+        state.create_wizard.quota = "100G".to_owned();
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_none());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::TargetFilesystem);
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardNext: TargetFilesystem step
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_next_target_fs_no_filesystems_sets_error() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+        // filesystems is empty by default.
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_some());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::TargetFilesystem);
+    }
+
+    #[test]
+    fn test_update_wizard_next_target_fs_with_filesystems_advances_to_compression() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_none());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Compression);
+    }
+
+    #[test]
+    fn test_update_wizard_next_target_fs_detects_compression_from_subvolumes() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+        // One subvolume with compression enabled.
+        let sv = make_subvolume("@home", "0/256", 0, None, Some("zstd:3"), None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.create_wizard.target_fs_idx = 0;
+        update(&mut state, Message::WizardNext);
+        // Default compress should be set to true because the FS has a compressed subvolume.
+        assert_eq!(state.create_wizard.compress, Some(true));
+    }
+
+    #[test]
+    fn test_update_wizard_next_target_fs_defaults_compress_off_when_no_compression() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+        let sv = make_subvolume("@home", "0/256", 0, None, None, None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.create_wizard.target_fs_idx = 0;
+        update(&mut state, Message::WizardNext);
+        assert_eq!(state.create_wizard.compress, Some(false));
+    }
+
+    #[test]
+    fn test_update_wizard_next_target_fs_does_not_override_user_set_compress() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::TargetFilesystem;
+        state.create_wizard.compress = Some(false); // user already chose
+        let sv = make_subvolume("@home", "0/256", 0, None, Some("zstd:3"), None);
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        update(&mut state, Message::WizardNext);
+        // compress was already Some — should not be changed.
+        assert_eq!(state.create_wizard.compress, Some(false));
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardNext: Compression step
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_next_compression_none_sets_error() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Compression;
+        state.create_wizard.compress = None;
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_some());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Compression);
+    }
+
+    #[test]
+    fn test_update_wizard_next_compression_set_advances_to_confirm() {
+        let mut state = AppState::new(make_config());
+        state.create_wizard.step = CreateWizardStep::Compression;
+        state.create_wizard.compress = Some(true);
+        update(&mut state, Message::WizardNext);
+        assert!(state.create_wizard.error.is_none());
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Confirm);
+    }
+
+    // -----------------------------------------------------------------------
+    // update() — WizardNext: Confirm step (submission)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_update_wizard_next_confirm_returns_create_subvolume_command() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        state.create_wizard = CreateWizardState {
+            step: CreateWizardStep::Confirm,
+            name: "@photos".to_owned(),
+            mount_point: "/home/user/photos".to_owned(),
+            quota: "50G".to_owned(),
+            target_fs_idx: 0,
+            compress: Some(true),
+            error: None,
+        };
+        let cmd = update(&mut state, Message::WizardNext);
+        match cmd {
+            Command::CreateSubvolume { name, mount_point, quota, compress, .. } => {
+                assert_eq!(name, "@photos");
+                assert_eq!(mount_point, PathBuf::from("/home/user/photos"));
+                assert_eq!(quota, Some(50 * 1024 * 1024 * 1024));
+                assert!(compress);
+            }
+            other => panic!("expected CreateSubvolume, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_update_wizard_next_confirm_resets_wizard_and_goes_to_dashboard() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        state.create_wizard = CreateWizardState {
+            step: CreateWizardStep::Confirm,
+            name: "@photos".to_owned(),
+            mount_point: "/photos".to_owned(),
+            quota: String::new(),
+            target_fs_idx: 0,
+            compress: Some(false),
+            error: None,
+        };
+        update(&mut state, Message::WizardNext);
+        assert_eq!(state.active_screen, crate::screens::Screen::Dashboard);
+        assert_eq!(state.create_wizard.step, CreateWizardStep::Name);
+        assert!(state.create_wizard.name.is_empty());
+    }
+
+    #[test]
+    fn test_update_wizard_next_confirm_no_fs_sets_error() {
+        let mut state = AppState::new(make_config());
+        // filesystems is empty but target_fs_idx = 0 — lookup will fail.
+        state.create_wizard = CreateWizardState {
+            step: CreateWizardStep::Confirm,
+            name: "@photos".to_owned(),
+            mount_point: "/photos".to_owned(),
+            quota: String::new(),
+            target_fs_idx: 0,
+            compress: Some(false),
+            error: None,
+        };
+        let cmd = update(&mut state, Message::WizardNext);
+        assert!(matches!(cmd, Command::None));
+        assert!(state.create_wizard.error.is_some());
+    }
+
+    #[test]
+    fn test_update_wizard_next_confirm_invalid_quota_sets_error() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        state.create_wizard = CreateWizardState {
+            step: CreateWizardStep::Confirm,
+            name: "@photos".to_owned(),
+            mount_point: "/photos".to_owned(),
+            quota: "notasize".to_owned(), // will fail parse_size at submit time
+            target_fs_idx: 0,
+            compress: Some(false),
+            error: None,
+        };
+        let cmd = update(&mut state, Message::WizardNext);
+        assert!(matches!(cmd, Command::None));
+        assert!(state.create_wizard.error.is_some());
+    }
+
+    #[test]
+    fn test_update_wizard_next_confirm_empty_quota_means_no_quota() {
+        let mut state = AppState::new(make_config());
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
+        state.create_wizard = CreateWizardState {
+            step: CreateWizardStep::Confirm,
+            name: "@photos".to_owned(),
+            mount_point: "/photos".to_owned(),
+            quota: String::new(),
+            target_fs_idx: 0,
+            compress: Some(false),
+            error: None,
+        };
+        let cmd = update(&mut state, Message::WizardNext);
+        match cmd {
+            Command::CreateSubvolume { quota, .. } => assert_eq!(quota, None),
+            other => panic!("expected CreateSubvolume with quota=None, got {other:?}"),
+        }
     }
 }

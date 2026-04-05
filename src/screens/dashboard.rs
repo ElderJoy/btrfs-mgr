@@ -33,12 +33,12 @@ pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
         .split(area);
 
     render_main(state, frame, chunks[0]);
-    render_status_bar(state, frame, chunks[1]);
+    super::render_status_bar(state, frame, chunks[1]);
     render_help_bar(frame, chunks[2]);
 }
 
 /// Handle a key event on the dashboard. Returns `Some(Message)` if consumed.
-pub fn handle_key(_state: &AppState, key: KeyEvent) -> Option<Message> {
+pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
     // Ignore modifier-augmented keys except Shift (for Shift+Tab, uppercase).
     if key
         .modifiers
@@ -58,6 +58,37 @@ pub fn handle_key(_state: &AppState, key: KeyEvent) -> Option<Message> {
 
         // Refresh data
         KeyCode::Char('r') | KeyCode::Char('R') => Some(Message::Refresh),
+
+        // Navigate to operation screens (only meaningful when a subvolume is selected).
+        KeyCode::Char('e') | KeyCode::Char('E') => {
+            if state.selected_fs().is_some() {
+                Some(Message::ChangeScreen(crate::screens::Screen::ChangeQuota))
+            } else {
+                None
+            }
+        }
+        KeyCode::Char('c') | KeyCode::Char('C') => {
+            if !state.filesystems.is_empty() {
+                Some(Message::ChangeScreen(
+                    crate::screens::Screen::CreateSubvolume,
+                ))
+            } else {
+                None
+            }
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') => {
+            if state
+                .selected_fs()
+                .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                .is_some()
+            {
+                Some(Message::ChangeScreen(
+                    crate::screens::Screen::RemoveSubvolume,
+                ))
+            } else {
+                None
+            }
+        }
 
         // Quit is handled as a global key in update() — not consumed here.
         _ => None,
@@ -305,37 +336,13 @@ fn render_subvolume_table(
 // Status and help bars
 // ---------------------------------------------------------------------------
 
-fn render_status_bar(state: &AppState, frame: &mut Frame, area: Rect) {
-    let (text, style) = if let Some(err) = &state.error_message {
-        let spans = vec![
-            Span::styled(
-                " ERROR ",
-                Style::default()
-                    .bg(Color::Red)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(err.as_str(), Style::default().fg(Color::Red)),
-        ];
-        (Line::from(spans), Style::default())
-    } else if let Some(status) = &state.status_message {
-        let spans = vec![
-            Span::styled(" ● ", Style::default().fg(Color::Yellow)),
-            Span::styled(status.as_str(), Style::default().fg(Color::Yellow)),
-        ];
-        (Line::from(spans), Style::default())
-    } else {
-        (Line::from(""), Style::default())
-    };
-
-    frame.render_widget(Paragraph::new(text).style(style), area);
-}
-
 fn render_help_bar(frame: &mut Frame, area: Rect) {
     let keys = vec![
         (" Up/Dn ", "navigate"),
         (" Tab ", "switch disk"),
+        (" e ", "quota"),
+        (" c ", "create"),
+        (" d ", "delete"),
         (" r ", "refresh"),
         (" q ", "quit"),
     ];
