@@ -269,6 +269,7 @@ fn merge_subvolumes(
                 uuid: String::new(),
                 generation: 0,
                 quota,
+                compress: m.compress.clone(),
                 fs_uuid: fs_uuid.to_owned(),
             })
         })

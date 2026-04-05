@@ -36,6 +36,8 @@ pub struct Subvolume {
     pub uuid: String,
     pub generation: u64,
     pub quota: QuotaInfo,
+    /// Compression algorithm and level (e.g. "zstd:3"), None if not compressed.
+    pub compress: Option<String>,
     /// Filesystem UUID this subvolume belongs to.
     pub fs_uuid: String,
 }

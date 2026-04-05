@@ -622,6 +622,7 @@ mod tests {
             uuid: "sv-uuid".to_owned(),
             generation: 1,
             quota: QuotaInfo::default(),
+            compress: None,
             fs_uuid: "uuid-x".to_owned(),
         };
         let mut state = AppState::new(make_config());
@@ -834,6 +835,7 @@ mod tests {
             uuid: "u".to_owned(),
             generation: 1,
             quota: QuotaInfo::default(),
+            compress: None,
             fs_uuid: "f".to_owned(),
         };
         let mut state = AppState::new(make_config());

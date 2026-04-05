@@ -146,7 +146,14 @@ fn render_filesystem_block(
         .split(inner);
 
     render_usage_bar(frame, inner_chunks[0], fs);
-    render_subvolume_table(frame, inner_chunks[1], fs, is_selected, selected_sv_idx);
+    render_subvolume_table(
+        state,
+        frame,
+        inner_chunks[1],
+        fs,
+        is_selected,
+        selected_sv_idx,
+    );
 }
 
 fn render_usage_bar(frame: &mut Frame, area: Rect, fs: &Filesystem) {
@@ -196,6 +203,7 @@ fn render_usage_bar(frame: &mut Frame, area: Rect, fs: &Filesystem) {
 }
 
 fn render_subvolume_table(
+    state: &AppState,
     frame: &mut Frame,
     area: Rect,
     fs: &Filesystem,
@@ -207,11 +215,11 @@ fn render_subvolume_table(
         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
 
     let header = Row::new(vec![
-        Cell::from("ID"),
-        Cell::from("Path"),
-        Cell::from("Referenced"),
-        Cell::from("Quota limit"),
-        Cell::from("Flags"),
+        Cell::from("Mount"),
+        Cell::from("Used"),
+        Cell::from("Limit"),
+        Cell::from("Use%"),
+        Cell::from("Compr"),
     ])
     .style(header_style);
 
@@ -220,38 +228,57 @@ fn render_subvolume_table(
         .iter()
         .enumerate()
         .map(|(idx, sv)| {
-            let quota_str = match sv.quota.max_referenced {
-                Some(limit) => format_bytes(limit),
-                None => "-".to_owned(),
-            };
-            let ref_str = if sv.quota.referenced > 0 {
+            // Mount point path, shortened with ~/
+            let mount_str = sv
+                .mount_point
+                .as_ref()
+                .map(|p| shorten_path(state, &p.to_string_lossy()))
+                .unwrap_or_else(|| sv.path.clone());
+
+            // Usage
+            let used_str = if sv.quota.referenced > 0 {
                 format_bytes(sv.quota.referenced)
             } else {
                 "-".to_owned()
             };
 
-            let mut flags = Vec::new();
-            if sv.is_snapshot {
-                flags.push("snap");
-            }
-            if sv.is_readonly {
-                flags.push("ro");
-            }
-            if sv.is_mounted {
-                flags.push("mnt");
-            }
-            let flags_str = if flags.is_empty() {
-                "-".to_owned()
-            } else {
-                flags.join(" ")
+            // Quota limit
+            let limit_str = match sv.quota.max_referenced {
+                Some(limit) => format_bytes(limit),
+                None => "none".to_owned(),
+            };
+
+            // Usage % relative to quota
+            let pct_str = match sv.quota.max_referenced {
+                Some(limit) if limit > 0 && sv.quota.referenced > 0 => {
+                    let pct = (sv.quota.referenced as f64 / limit as f64 * 100.0) as u16;
+                    format!("{pct}%")
+                }
+                _ => "-".to_owned(),
+            };
+
+            // Compression
+            let comp_str = match &sv.compress {
+                Some(c) => c.clone(),
+                None => "off".to_owned(),
+            };
+
+            // Color the usage % cell
+            let pct_cell = match sv.quota.max_referenced {
+                Some(limit) if limit > 0 && sv.quota.referenced > 0 => {
+                    let ratio = sv.quota.referenced as f64 / limit as f64;
+                    let color = usage_color(ratio);
+                    Cell::from(pct_str).style(Style::default().fg(color))
+                }
+                _ => Cell::from(pct_str),
             };
 
             let row = Row::new(vec![
-                Cell::from(sv.id.to_string()),
-                Cell::from(sv.path.as_str()),
-                Cell::from(ref_str),
-                Cell::from(quota_str),
-                Cell::from(flags_str),
+                Cell::from(mount_str),
+                Cell::from(used_str),
+                Cell::from(limit_str),
+                pct_cell,
+                Cell::from(comp_str),
             ]);
 
             if is_selected_fs && idx == selected_sv_idx {
@@ -263,15 +290,13 @@ fn render_subvolume_table(
         .collect();
 
     let widths = [
-        Constraint::Length(6),  // ID
-        Constraint::Min(20),    // Path
-        Constraint::Length(12), // Referenced
-        Constraint::Length(12), // Quota limit
-        Constraint::Length(12), // Flags
+        Constraint::Min(15),    // Mount
+        Constraint::Length(10), // Used
+        Constraint::Length(10), // Limit
+        Constraint::Length(6),  // Use%
+        Constraint::Length(8),  // Compr
     ];
 
-    // Use plain render (not stateful) to avoid highlight_spacing column
-    // allocation that causes rendering artifacts in some terminals.
     let table = Table::new(rows, widths).header(header);
     frame.render_widget(table, area);
 }
@@ -417,6 +442,7 @@ mod tests {
             uuid: format!("sv-uuid-{id}"),
             generation: 1,
             quota: QuotaInfo::default(),
+            compress: None,
             fs_uuid: "test-fs-uuid".to_owned(),
         }
     }
