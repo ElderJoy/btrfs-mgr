@@ -8,6 +8,7 @@ use crate::app::{AppState, Message};
 pub mod change_quota;
 pub mod create_subvol;
 pub mod dashboard;
+pub mod health;
 pub mod mount_subvol;
 pub mod purge_subvol;
 pub mod unmount_subvol;
@@ -42,6 +43,7 @@ pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
         Screen::UnmountSubvolume => unmount_subvol::render(state, frame, area),
         Screen::PurgeSubvolume => purge_subvol::render(state, frame, area),
         Screen::MountSubvolume => mount_subvol::render(state, frame, area),
+        Screen::Health => health::render(state, frame, area),
         // Remaining screens are implemented in later phases.
         _ => render_placeholder(state.active_screen, frame, area),
     }
@@ -58,6 +60,7 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
         Screen::UnmountSubvolume => unmount_subvol::handle_key(state, key),
         Screen::PurgeSubvolume => purge_subvol::handle_key(state, key),
         Screen::MountSubvolume => mount_subvol::handle_key(state, key),
+        Screen::Health => health::handle_key(state, key),
         _ => None,
     }
 }
@@ -101,13 +104,13 @@ fn render_placeholder(screen: Screen, frame: &mut Frame, area: Rect) {
     let name = match screen {
         Screen::Snapshots => "Snapshots",
         Screen::Compression => "Compression Stats",
-        Screen::Health => "Health",
         Screen::Dashboard
         | Screen::ChangeQuota
         | Screen::CreateSubvolume
         | Screen::UnmountSubvolume
         | Screen::PurgeSubvolume
-        | Screen::MountSubvolume => {
+        | Screen::MountSubvolume
+        | Screen::Health => {
             unreachable!("screen {screen:?} has a dedicated renderer")
         }
     };

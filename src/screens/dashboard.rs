@@ -120,11 +120,18 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
                 .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
                 .is_some_and(|sv| !sv.is_mounted)
             {
-                // Phase 4 will implement the MountSubvolume screen.
-                // For now navigate to it so the placeholder renders.
                 Some(Message::ChangeScreen(
                     crate::screens::Screen::MountSubvolume,
                 ))
+            } else {
+                None
+            }
+        }
+
+        // Navigate to Health screen for the selected filesystem.
+        KeyCode::Char('h') | KeyCode::Char('H') => {
+            if state.selected_fs().is_some() {
+                Some(Message::ChangeScreen(crate::screens::Screen::Health))
             } else {
                 None
             }
@@ -344,10 +351,24 @@ fn render_subvolume_table(
                 _ => "-".to_owned(),
             };
 
-            // Compression
-            let comp_str = match &sv.compress {
-                Some(c) => c.clone(),
-                None => "off".to_owned(),
+            // Compression: algorithm + ratio from compsize if available
+            let comp_str = {
+                let algo = match &sv.compress {
+                    Some(c) => c.as_str(),
+                    None => "off",
+                };
+                if let Some(mp) = &sv.mount_point {
+                    if state.comp_loading.contains(mp.as_path()) {
+                        format!("{algo} (…)")
+                    } else if let Some(stats) = state.comp_stats.get(mp.as_path()) {
+                        let pct = (stats.compression_ratio * 100.0) as u32;
+                        format!("{algo} ({pct}%)")
+                    } else {
+                        algo.to_owned()
+                    }
+                } else {
+                    algo.to_owned()
+                }
             };
 
             // Color the usage % cell
@@ -383,7 +404,7 @@ fn render_subvolume_table(
         Constraint::Length(10), // Used
         Constraint::Length(10), // Limit
         Constraint::Length(6),  // Use%
-        Constraint::Length(8),  // Compr
+        Constraint::Length(15), // Compr
     ];
 
     let table = Table::new(rows, widths).header(header);
@@ -404,6 +425,7 @@ fn render_help_bar(frame: &mut Frame, area: Rect, selected_is_mounted: bool) {
         (" Up/Dn ", "navigate"),
         (" Tab ", "switch disk"),
         (" c ", "create"),
+        (" h ", "health"),
         (" r ", "refresh"),
         (" q ", "quit"),
     ];

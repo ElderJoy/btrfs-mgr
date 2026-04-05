@@ -166,7 +166,7 @@ pub enum NavDirection {
 
 /// All messages that flow through the TEA update loop.
 #[derive(Debug)]
-#[allow(dead_code)] // Phase 4-5 variants: SnapshotsLoaded, CompStatsLoaded, ScrubStatusLoaded, DeviceStatsLoaded, ClearError, ClearStatus
+#[allow(dead_code)] // Phase 5 variants: SnapshotsLoaded, CompStatsLoaded
 pub enum Message {
     // -- Input events --
     KeyPress(KeyEvent),
@@ -202,7 +202,13 @@ pub enum Message {
     SubvolMounted(Result<(), String>),
     SnapshotCreated(Result<String, String>),
     SnapshotDeleted(Result<(), String>),
-    ScrubStarted(Result<(), String>),
+    ScrubStarted {
+        result: Result<(), String>,
+        /// Filesystem UUID — used to trigger polling after a successful start.
+        fs_uuid: String,
+        /// Mount point — used to spawn the first poll immediately after start.
+        mount_point: PathBuf,
+    },
 
     // -- UI state --
     Confirm(bool),
@@ -229,6 +235,18 @@ pub enum Message {
     /// Submit the mount request (validated: path must be absolute).
     MountSubmit,
 
+    // -- Health screen --
+    /// Trigger a scrub start on the given filesystem (dispatched by health screen 's' key).
+    StartScrub {
+        mount_point: PathBuf,
+        fs_uuid: String,
+    },
+    /// Reload scrub status and device stats for the given filesystem (health screen 'r' key).
+    RefreshHealth {
+        mount_point: PathBuf,
+        fs_uuid: String,
+    },
+
     // -- Generic error display --
     /// Display an error message without navigating away.
     SetError(String),
@@ -248,7 +266,7 @@ pub enum Message {
 
 /// Side effects returned by [`update`] to be executed by the event loop.
 #[derive(Debug)]
-#[allow(dead_code)] // Phase 4-5 variants: Batch, LoadSnapshots, LoadCompStats, LoadScrubStatus, LoadDeviceStats, CreateSnapshot, StartScrub
+#[allow(dead_code)] // Phase 5 variants: LoadSnapshots, LoadCompStats, CreateSnapshot
 pub enum Command {
     /// No side effect.
     None,
@@ -316,6 +334,14 @@ pub enum Command {
     },
     /// Start scrub (privileged).
     StartScrub {
+        mount_point: PathBuf,
+        fs_uuid: String,
+    },
+    /// Poll scrub status periodically until the scrub is no longer running.
+    ///
+    /// Spawns a background interval task that sends `LoadScrubStatus` every
+    /// `config.scrub_poll_secs` seconds while the status is `Running`.
+    PollScrubStatus {
         mount_point: PathBuf,
         fs_uuid: String,
     },
@@ -432,6 +458,29 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                     state.filesystems = filesystems;
                     state.status_message = None;
                     state.error_message = None;
+
+                    // Kick off compsize for all mounted subvols to populate
+                    // the dashboard Compr column with ratios.
+                    let mut cmds = Vec::new();
+                    for fs in &state.filesystems {
+                        for sv in &fs.subvolumes {
+                            if let Some(mp) = &sv.mount_point {
+                                if sv.is_mounted
+                                    && !state.comp_loading.contains(mp.as_path())
+                                    && !state.comp_stats.contains_key(mp.as_path())
+                                {
+                                    state.comp_loading.insert(mp.clone());
+                                    cmds.push(Command::LoadCompStats {
+                                        mount_point: mp.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if cmds.is_empty() {
+                        return Command::None;
+                    }
+                    return Command::Batch(cmds);
                 }
                 Err(err) => {
                     state.error_message = Some(format!("Failed to load data: {err}"));
@@ -462,8 +511,7 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
             match screen {
                 crate::screens::Screen::UnmountSubvolume => {
                     if let Some(fs) = state.selected_fs() {
-                        let mounted_count =
-                            fs.subvolumes.iter().filter(|sv| sv.is_mounted).count();
+                        let mounted_count = fs.subvolumes.iter().filter(|sv| sv.is_mounted).count();
                         if mounted_count <= 1 {
                             state.error_message = Some(
                                 "Cannot unmount: this is the last mounted subvolume on the filesystem.".to_owned(),
@@ -479,9 +527,8 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                         .map(|sv| sv.is_mounted)
                         .unwrap_or(true);
                     if sv_is_mounted {
-                        state.error_message = Some(
-                            "Cannot purge a mounted subvolume. Unmount it first.".to_owned(),
-                        );
+                        state.error_message =
+                            Some("Cannot purge a mounted subvolume. Unmount it first.".to_owned());
                         return Command::None;
                     }
                 }
@@ -492,8 +539,7 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                         .map(|sv| sv.is_mounted)
                         .unwrap_or(false);
                     if sv_is_mounted {
-                        state.error_message =
-                            Some("This subvolume is already mounted.".to_owned());
+                        state.error_message = Some("This subvolume is already mounted.".to_owned());
                         return Command::None;
                     }
                 }
@@ -586,6 +632,23 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
 
                     state.error_message = None;
                 }
+                crate::screens::Screen::Health => {
+                    state.error_message = None;
+                    // Eagerly load scrub status and device stats on entry.
+                    if let Some(fs) = state.selected_fs() {
+                        return Command::Batch(vec![
+                            Command::LoadScrubStatus {
+                                mount_point: fs.any_mount_point.clone(),
+                                fs_uuid: fs.uuid.clone(),
+                            },
+                            Command::LoadDeviceStats {
+                                mount_point: fs.any_mount_point.clone(),
+                                fs_uuid: fs.uuid.clone(),
+                            },
+                        ]);
+                    }
+                }
+
                 _ => {}
             }
             Command::None
@@ -744,17 +807,56 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
             Command::LoadData
         }
 
-        Message::ScrubStarted(result) => {
-            match result {
-                Ok(()) => {
-                    state.status_message = Some("Scrub started.".to_owned());
-                }
-                Err(err) => {
-                    state.error_message = Some(format!("Scrub start failed: {err}"));
-                }
+        Message::ScrubStarted {
+            result,
+            fs_uuid,
+            mount_point,
+        } => match result {
+            Ok(()) => {
+                state.status_message = Some("Scrub started.".to_owned());
+                // Immediately load scrub status and start the polling loop.
+                Command::Batch(vec![
+                    Command::LoadScrubStatus {
+                        mount_point: mount_point.clone(),
+                        fs_uuid: fs_uuid.clone(),
+                    },
+                    Command::PollScrubStatus {
+                        mount_point,
+                        fs_uuid,
+                    },
+                ])
             }
-            Command::None
+            Err(err) => {
+                state.error_message = Some(format!("Scrub start failed: {err}"));
+                Command::None
+            }
+        },
+
+        Message::StartScrub {
+            mount_point,
+            fs_uuid,
+        } => {
+            state.status_message = Some("Starting scrub…".to_owned());
+            state.error_message = None;
+            Command::StartScrub {
+                mount_point,
+                fs_uuid,
+            }
         }
+
+        Message::RefreshHealth {
+            mount_point,
+            fs_uuid,
+        } => Command::Batch(vec![
+            Command::LoadScrubStatus {
+                mount_point: mount_point.clone(),
+                fs_uuid: fs_uuid.clone(),
+            },
+            Command::LoadDeviceStats {
+                mount_point,
+                fs_uuid,
+            },
+        ]),
 
         Message::Confirm(confirmed) => {
             let action = state.confirm_action.take();
@@ -1552,9 +1654,16 @@ mod tests {
     #[test]
     fn test_update_scrub_started_ok_does_not_trigger_reload() {
         let mut state = AppState::new(make_config());
-        let cmd = update(&mut state, Message::ScrubStarted(Ok(())));
-        // ScrubStarted returns Command::None, not LoadData.
-        assert!(matches!(cmd, Command::None));
+        let cmd = update(
+            &mut state,
+            Message::ScrubStarted {
+                result: Ok(()),
+                fs_uuid: "test-uuid".to_owned(),
+                mount_point: PathBuf::from("/mnt/test"),
+            },
+        );
+        // ScrubStarted success triggers scrub polling, not a full data reload.
+        assert!(!matches!(cmd, Command::LoadData));
     }
 
     // -----------------------------------------------------------------------

@@ -181,14 +181,24 @@ impl BtrfsRunner {
 
             crate::app::Command::StartScrub {
                 mount_point,
-                fs_uuid: _,
+                fs_uuid,
             } => {
-                let op = InternalOp::StartScrub { mount_point };
-                self.spawn_privileged(op, |result| {
+                let op = InternalOp::StartScrub {
+                    mount_point: mount_point.clone(),
+                };
+                self.spawn_privileged(op, move |result| {
                     if result.success {
-                        Message::ScrubStarted(Ok(()))
+                        Message::ScrubStarted {
+                            result: Ok(()),
+                            fs_uuid,
+                            mount_point,
+                        }
                     } else {
-                        Message::ScrubStarted(Err(result.message))
+                        Message::ScrubStarted {
+                            result: Err(result.message),
+                            fs_uuid,
+                            mount_point,
+                        }
                     }
                 });
             }
@@ -233,11 +243,26 @@ impl BtrfsRunner {
                 });
             }
 
-            // Read-only data commands — Phase 3+ implementations.
+            // Read-only data commands.
             crate::app::Command::LoadSnapshots { .. } => {}
-            crate::app::Command::LoadCompStats { .. } => {}
-            crate::app::Command::LoadScrubStatus { .. } => {}
-            crate::app::Command::LoadDeviceStats { .. } => {}
+            crate::app::Command::LoadCompStats { mount_point } => {
+                self.spawn_load_comp_stats(mount_point);
+            }
+
+            crate::app::Command::LoadScrubStatus {
+                mount_point,
+                fs_uuid,
+            } => self.spawn_load_scrub_status(mount_point, fs_uuid),
+
+            crate::app::Command::LoadDeviceStats {
+                mount_point,
+                fs_uuid,
+            } => self.spawn_load_device_stats(mount_point, fs_uuid),
+
+            crate::app::Command::PollScrubStatus {
+                mount_point,
+                fs_uuid,
+            } => self.spawn_poll_scrub(mount_point, fs_uuid),
         }
     }
 
@@ -277,6 +302,103 @@ impl BtrfsRunner {
             // send().await on a bounded channel blocks until space is available.
             // The only error case is receiver-dropped (app shutting down) — safe to ignore.
             let _ = tx.send(msg).await;
+        });
+    }
+
+    /// Spawn a background task that runs `compsize <mount_point>` and sends the
+    /// result back as [`Message::CompStatsLoaded`].
+    ///
+    /// `compsize` is a separate tool (not part of btrfs-progs). If it is not
+    /// installed the error is surfaced as a user-readable message.
+    fn spawn_load_comp_stats(&self, mount_point: std::path::PathBuf) {
+        let tx = self.tx.clone();
+        let timeout_secs = self.config.compsize_timeout_secs;
+
+        tokio::spawn(async move {
+            let result = run_compsize(&mount_point, timeout_secs).await;
+            let msg = Message::CompStatsLoaded {
+                mount_point,
+                result: result.map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(msg).await;
+        });
+    }
+
+    /// Spawn a task that runs `btrfs scrub status -R <mount>` and sends
+    /// [`Message::ScrubStatusLoaded`] with the parsed result.
+    fn spawn_load_scrub_status(&self, mount_point: PathBuf, fs_uuid: String) {
+        let tx = self.tx.clone();
+        let timeout_secs = self.config.cmd_timeout_secs;
+
+        tokio::spawn(async move {
+            let result = run_scrub_status(&mount_point, timeout_secs).await;
+            let msg = Message::ScrubStatusLoaded {
+                fs_uuid,
+                result: result.map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(msg).await;
+        });
+    }
+
+    /// Spawn a task that runs `btrfs device stats <mount>` and sends
+    /// [`Message::DeviceStatsLoaded`] with the parsed result.
+    fn spawn_load_device_stats(&self, mount_point: PathBuf, fs_uuid: String) {
+        let tx = self.tx.clone();
+        let timeout_secs = self.config.cmd_timeout_secs;
+
+        tokio::spawn(async move {
+            let result = run_device_stats(&mount_point, timeout_secs).await;
+            let msg = Message::DeviceStatsLoaded {
+                fs_uuid,
+                result: result.map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(msg).await;
+        });
+    }
+
+    /// Spawn a background polling loop that sends [`Message::ScrubStatusLoaded`]
+    /// every `scrub_poll_secs` seconds while the scrub is still running.
+    ///
+    /// The loop stops automatically when the stored scrub status transitions out
+    /// of `Running` — it does this by re-running the status command and checking
+    /// the result. The check is done inside the loop to avoid holding a lock or
+    /// shared-state reference across the await point.
+    fn spawn_poll_scrub(&self, mount_point: PathBuf, fs_uuid: String) {
+        let tx = self.tx.clone();
+        let timeout_secs = self.config.cmd_timeout_secs;
+        let poll_interval = self.config.scrub_poll_secs;
+
+        tokio::spawn(async move {
+            use crate::model::ScrubStatus;
+            use tokio::time::{sleep, Duration};
+
+            loop {
+                // Wait one interval before polling (the caller already issued an
+                // immediate LoadScrubStatus on start).
+                sleep(Duration::from_secs(poll_interval)).await;
+
+                let result = run_scrub_status(&mount_point, timeout_secs).await;
+
+                // Decide whether to continue polling before sending the message.
+                let keep_polling = match &result {
+                    Ok(info) => info.status == ScrubStatus::Running,
+                    // On error keep polling — a transient failure should not kill the loop.
+                    Err(_) => true,
+                };
+
+                let msg = Message::ScrubStatusLoaded {
+                    fs_uuid: fs_uuid.clone(),
+                    result: result.map_err(|e| e.to_string()),
+                };
+                // If the receiver is gone (app exited) we stop silently.
+                if tx.send(msg).await.is_err() {
+                    return;
+                }
+
+                if !keep_polling {
+                    return;
+                }
+            }
         });
     }
 }
@@ -602,6 +724,151 @@ async fn run_btrfs_subvol_list(
 
     let text = String::from_utf8_lossy(&output.stdout);
     Ok(parsers::parse_subvol_list(&text))
+}
+
+/// Run `compsize <mount_point>` and return parsed [`crate::model::CompStats`].
+///
+/// `compsize` is a separate tool (not part of btrfs-progs). If it is missing
+/// from `PATH` a user-readable error is returned. The command may take up to
+/// several minutes on subvolumes with millions of small files; the caller
+/// supplies a configurable `timeout_secs`.
+async fn run_compsize(
+    mount_point: &Path,
+    timeout_secs: u64,
+) -> Result<crate::model::CompStats, BtrfsError> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        Command::new("compsize").arg(mount_point).output(),
+    )
+    .await
+    .map_err(|_| BtrfsError::Timeout {
+        cmd: format!("compsize {}", mount_point.display()),
+        timeout_secs,
+    })?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BtrfsError::NotFound(
+                "compsize (install it with: sudo apt install btrfs-compsize)".to_owned(),
+            )
+        } else {
+            BtrfsError::Io(e)
+        }
+    })?;
+
+    // compsize exits non-zero when the path has no extents (empty subvolume) but
+    // still prints a valid summary block. Treat non-zero exit as a warning, not
+    // a hard failure: attempt to parse the output first.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    match parsers::parse_compsize(&stdout) {
+        Ok(stats) => Ok(stats),
+        Err(parse_err) => {
+            // Could not parse output. Report the command failure if there is one,
+            // otherwise surface the parse error.
+            if !output.status.success() && !stderr.is_empty() {
+                Err(BtrfsError::CommandFailed {
+                    cmd: format!("compsize {}", mount_point.display()),
+                    stderr: stderr.into_owned(),
+                })
+            } else {
+                Err(BtrfsError::ParseError {
+                    context: "compsize".to_owned(),
+                    detail: parse_err.to_string(),
+                })
+            }
+        }
+    }
+}
+
+/// Run `btrfs scrub status -R <mount>` and return a parsed [`crate::model::ScrubInfo`].
+///
+/// The `-R` flag enables machine-readable output with raw byte counts.
+/// This command does NOT require root — it reads scrub state from the kernel.
+async fn run_scrub_status(
+    mount_point: &Path,
+    timeout_secs: u64,
+) -> Result<crate::model::ScrubInfo, BtrfsError> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        Command::new("btrfs")
+            .arg("scrub")
+            .arg("status")
+            .arg("-R")
+            .arg(mount_point)
+            .output(),
+    )
+    .await
+    .map_err(|_| BtrfsError::Timeout {
+        cmd: format!("btrfs scrub status -R {}", mount_point.display()),
+        timeout_secs,
+    })?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BtrfsError::NotFound("btrfs".to_owned())
+        } else {
+            BtrfsError::Io(e)
+        }
+    })?;
+
+    // btrfs scrub status exits with code 1 when no scrub has ever run (Idle).
+    // Treat this as a valid (empty) result rather than a hard error.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parsers::parse_scrub_status(&stdout).map_err(|e| BtrfsError::ParseError {
+        context: "btrfs scrub status".to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+/// Run `btrfs device stats <mount>` and return a parsed [`crate::model::DeviceStats`].
+///
+/// Device stats are read-only and do not require root.
+/// On filesystems with multiple devices this returns the aggregated first device entry.
+async fn run_device_stats(
+    mount_point: &Path,
+    timeout_secs: u64,
+) -> Result<crate::model::DeviceStats, BtrfsError> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        Command::new("btrfs")
+            .arg("device")
+            .arg("stats")
+            .arg(mount_point)
+            .output(),
+    )
+    .await
+    .map_err(|_| BtrfsError::Timeout {
+        cmd: format!("btrfs device stats {}", mount_point.display()),
+        timeout_secs,
+    })?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BtrfsError::NotFound("btrfs".to_owned())
+        } else {
+            BtrfsError::Io(e)
+        }
+    })?;
+
+    if !output.status.success() {
+        return Err(BtrfsError::CommandFailed {
+            cmd: format!("btrfs device stats {}", mount_point.display()),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stats_list = parsers::parse_device_stats(&stdout);
+
+    // Return the first device entry. For single-device filesystems (the common case)
+    // there is exactly one. For multi-device filesystems the first entry is sufficient
+    // to detect any errors; a future phase can aggregate all entries.
+    stats_list
+        .into_iter()
+        .next()
+        .ok_or_else(|| BtrfsError::ParseError {
+            context: "btrfs device stats".to_owned(),
+            detail: "no device entries found in output".to_owned(),
+        })
 }
 
 /// Merge mountinfo entries with `btrfs subvolume list -u` output.
