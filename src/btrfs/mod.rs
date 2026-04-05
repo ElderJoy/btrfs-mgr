@@ -18,9 +18,7 @@ use crate::app::Message;
 use crate::config::AppConfig;
 use crate::model::{Filesystem, QuotaInfo, Subvolume};
 
-use self::types::{
-    FsDfOutput, LsblkDevice, LsblkOutput, QgroupEntry, QgroupShowOutput, SubvolListOutput,
-};
+use self::types::{LsblkDevice, LsblkOutput, MountInfo};
 
 /// Error type for btrfs command execution and parsing failures.
 #[derive(Debug, thiserror::Error)]
@@ -104,45 +102,48 @@ impl BtrfsRunner {
 // Data loading helpers
 // ---------------------------------------------------------------------------
 
-/// Run lsblk, subvol list, qgroup show, and fs df in parallel, then merge.
+/// Read `/proc/self/mountinfo`, run `btrfs filesystem df --raw` per filesystem, then merge.
+///
+/// Subvolume data comes from mountinfo (no root required). Quota info is unavailable
+/// without root — subvolumes receive `QuotaInfo::default()` (all zeros / no limits).
 async fn load_all_data(timeout_secs: u64) -> Result<Vec<Filesystem>, BtrfsError> {
-    // Discover btrfs devices via lsblk.
+    // Discover btrfs devices via lsblk for device metadata (model, label, uuid).
     let lsblk_output = run_lsblk(timeout_secs).await?;
-    let btrfs_devices = collect_btrfs_devices(&lsblk_output.blockdevices);
+    let btrfs_devices = collect_btrfs_devices(&lsblk_output.blockdevices, None);
+
+    // Read all btrfs mounts from /proc/self/mountinfo (no root required).
+    let mountinfo_content = tokio::fs::read_to_string("/proc/self/mountinfo")
+        .await
+        .map_err(BtrfsError::Io)?;
+    let all_mounts = parsers::parse_mountinfo(&mountinfo_content);
 
     let mut filesystems: Vec<Filesystem> = Vec::with_capacity(btrfs_devices.len());
 
-    for device in btrfs_devices {
+    for (device, effective_model) in &btrfs_devices {
         let Some(uuid) = &device.uuid else {
             continue;
         };
-        let Some(mount_point_str) = first_mount_point(device) else {
-            // Device found but not mounted; cannot run btrfs commands against it.
+
+        // Find all mountinfo entries for this device.
+        let device_path = format!("/dev/{}", device.name);
+        let device_mounts: Vec<&MountInfo> = all_mounts
+            .iter()
+            .filter(|m| m.device == device_path)
+            .collect();
+
+        if device_mounts.is_empty() {
             continue;
-        };
-        let mount_point = PathBuf::from(&mount_point_str);
+        }
 
-        // Run subvol list, qgroup show, and fs df in parallel for this filesystem.
-        let (subvol_result, qgroup_result, df_result) = tokio::join!(
-            run_subvol_list(&mount_point, timeout_secs),
-            run_qgroup_show(&mount_point, timeout_secs),
-            run_fs_df(&mount_point, timeout_secs),
-        );
+        // Use the first available mount point to query filesystem usage via statvfs.
+        let any_mount = device_mounts[0].mount_point.clone();
 
-        let subvol_list = subvol_result?;
-        let qgroup_list = qgroup_result.unwrap_or_default();
-        let df_output = df_result?;
+        let (total_bytes, used_bytes, free_bytes) = stat_fs_usage(&any_mount)?;
 
-        let (total_bytes, used_bytes) = compute_usage(&df_output);
-        let free_bytes = total_bytes.saturating_sub(used_bytes);
+        // Read quota data from sysfs (no root required).
+        let qgroup_list = read_qgroup_sysfs(uuid);
 
-        let subvolumes = merge_subvolumes(
-            uuid,
-            &subvol_list,
-            &qgroup_list,
-            &mount_point,
-            &lsblk_output.blockdevices,
-        );
+        let subvolumes = merge_subvolumes(uuid, &device_mounts, &qgroup_list);
 
         filesystems.push(Filesystem {
             label: device
@@ -150,34 +151,42 @@ async fn load_all_data(timeout_secs: u64) -> Result<Vec<Filesystem>, BtrfsError>
                 .clone()
                 .unwrap_or_else(|| "(no label)".to_owned()),
             uuid: uuid.clone(),
-            device_path: format!("/dev/{}", device.name),
-            device_model: device.model.clone().unwrap_or_else(|| "Unknown".to_owned()),
+            device_path,
+            device_model: effective_model.unwrap_or("Unknown").to_owned(),
             total_bytes,
             used_bytes,
             free_bytes,
             subvolumes,
-            any_mount_point: mount_point,
+            any_mount_point: any_mount,
         });
     }
 
     Ok(filesystems)
 }
 
-/// Flatten the lsblk tree and return only devices with fstype=btrfs.
-fn collect_btrfs_devices(devices: &[LsblkDevice]) -> Vec<&LsblkDevice> {
+/// Flatten the lsblk tree and return btrfs devices with inherited parent model.
+///
+/// Partitions (children) often have `model: null` — the model belongs to the
+/// parent disk device. This function propagates the parent model downward.
+fn collect_btrfs_devices<'a>(
+    devices: &'a [LsblkDevice],
+    parent_model: Option<&'a str>,
+) -> Vec<(&'a LsblkDevice, Option<&'a str>)> {
     let mut result = Vec::new();
     for dev in devices {
+        let effective_model = dev.model.as_deref().or(parent_model);
         if dev.fstype.as_deref() == Some("btrfs") {
-            result.push(dev);
+            result.push((dev, effective_model));
         }
         if let Some(children) = &dev.children {
-            result.extend(collect_btrfs_devices(children));
+            result.extend(collect_btrfs_devices(children, effective_model));
         }
     }
     result
 }
 
 /// Return the first non-null mount point from an lsblk device entry.
+#[allow(dead_code)] // Retained for tests and future use in Phase 2+ mount resolution.
 fn first_mount_point(device: &LsblkDevice) -> Option<String> {
     device
         .mountpoints
@@ -186,29 +195,48 @@ fn first_mount_point(device: &LsblkDevice) -> Option<String> {
         .find_map(|mp| mp.clone())
 }
 
-/// Compute total and used bytes from `btrfs filesystem df` output.
+/// Get filesystem usage via statvfs (same numbers as `df`).
 ///
-/// Total = sum of all bg_total across block groups.
-/// Used  = sum of all bg_used across block groups.
-fn compute_usage(df: &FsDfOutput) -> (u64, u64) {
-    let total = df.filesystem_df.iter().map(|e| e.bg_total).sum();
-    let used = df.filesystem_df.iter().map(|e| e.bg_used).sum();
-    (total, used)
+/// Returns (total_bytes, used_bytes, free_bytes).
+fn stat_fs_usage(mount_point: &Path) -> Result<(u64, u64, u64), BtrfsError> {
+    let stat = nix::sys::statvfs::statvfs(mount_point).map_err(|e| BtrfsError::CommandFailed {
+        cmd: format!("statvfs({})", mount_point.display()),
+        stderr: e.to_string(),
+    })?;
+    let block_size = stat.fragment_size() as u64;
+    let total = stat.blocks() as u64 * block_size;
+    let free = stat.blocks_available() as u64 * block_size;
+    let used = total.saturating_sub(free);
+    Ok((total, used, free))
 }
 
-/// Merge subvolume entries with qgroup info and mount-point data.
+/// Build subvolume list from mountinfo entries for a single filesystem device.
+///
+/// Each mounted btrfs subvolume appears as one [`MountInfo`] entry. Quota info
+/// comes from `btrfs qgroup show` (requires root; empty if unavailable).
 fn merge_subvolumes(
     fs_uuid: &str,
-    subvol_list: &SubvolListOutput,
-    qgroup_list: &[QgroupEntry],
-    fs_mount: &Path,
-    all_devices: &[LsblkDevice],
+    device_mounts: &[&MountInfo],
+    qgroup_list: &[parsers::QgroupInfo],
 ) -> Vec<Subvolume> {
-    subvol_list
-        .subvolume_list
+    device_mounts
         .iter()
-        .map(|sv| {
-            let qgroup_id = format!("0/{}", sv.id);
+        .filter_map(|m| {
+            let id = m.subvol_id?;
+
+            let path = m
+                .subvol_path
+                .clone()
+                .unwrap_or_else(|| m.mount_point.to_string_lossy().into_owned());
+
+            let name = path
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or(&path)
+                .to_owned();
+
+            // Look up quota from qgroup data (0/<subvol_id>).
+            let qgroup_id = format!("0/{id}");
             let quota = qgroup_list
                 .iter()
                 .find(|q| q.qgroupid == qgroup_id)
@@ -216,7 +244,6 @@ fn merge_subvolumes(
                     qgroup_id: q.qgroupid.clone(),
                     referenced: q.referenced,
                     exclusive: q.exclusive,
-                    // Map 0 → None per arch review note: 0 means "no limit set".
                     max_referenced: if q.max_referenced == 0 {
                         None
                     } else {
@@ -230,54 +257,75 @@ fn merge_subvolumes(
                 })
                 .unwrap_or_default();
 
-            // Determine if a subvolume is mounted by scanning lsblk mount points.
-            let (mount_point, is_mounted) =
-                find_subvol_mount(fs_uuid, &sv.path, all_devices, fs_mount);
-
-            let is_snapshot = sv.parent_uuid.is_some() && sv.readonly;
-            let name = sv.path.rsplit('/').next().unwrap_or(&sv.path).to_owned();
-
-            Subvolume {
-                id: sv.id,
+            Some(Subvolume {
+                id,
                 name,
-                path: sv.path.clone(),
-                mount_point,
-                is_mounted,
-                is_snapshot,
-                is_readonly: sv.readonly,
-                parent_uuid: sv.parent_uuid.clone(),
-                uuid: sv.uuid.clone().unwrap_or_default(),
-                generation: sv.gen,
+                path,
+                mount_point: Some(m.mount_point.clone()),
+                is_mounted: true,
+                is_snapshot: false,
+                is_readonly: false,
+                parent_uuid: None,
+                uuid: String::new(),
+                generation: 0,
                 quota,
                 fs_uuid: fs_uuid.to_owned(),
-            }
+            })
         })
         .collect()
-}
-
-/// Try to find the mount point for a given subvolume path by scanning mounted devices.
-///
-/// Returns `(Some(mount_point), true)` if mounted, `(None, false)` otherwise.
-fn find_subvol_mount(
-    _fs_uuid: &str,
-    _subvol_path: &str,
-    all_devices: &[LsblkDevice],
-    fs_mount: &Path,
-) -> (Option<PathBuf>, bool) {
-    // Walk all devices looking for a mount point that has subvol= matching this path.
-    // For Phase 1 this is a best-effort scan; the full implementation reads /proc/mounts
-    // for subvol= options. Here we return the filesystem mount point for top-level subvols
-    // and None for the rest.
-    //
-    // Suppress unused variable warning for all_devices — it will be used in Phase 2+.
-    let _ = all_devices;
-    let _ = fs_mount;
-    (None, false)
 }
 
 // ---------------------------------------------------------------------------
 // Subprocess runners
 // ---------------------------------------------------------------------------
+
+/// Read qgroup data from sysfs — no root required.
+///
+/// Path: `/sys/fs/btrfs/<uuid>/qgroups/0_<id>/{referenced,max_referenced,exclusive,max_exclusive}`
+///
+/// Returns an empty Vec if sysfs entries don't exist (quotas not enabled).
+fn read_qgroup_sysfs(fs_uuid: &str) -> Vec<parsers::QgroupInfo> {
+    let base = PathBuf::from(format!("/sys/fs/btrfs/{fs_uuid}/qgroups"));
+    let entries = match std::fs::read_dir(&base) {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Qgroup dirs are named "0_<id>" (e.g. "0_256")
+            if !name.starts_with("0_") {
+                return None;
+            }
+            let dir = entry.path();
+            let qgroupid = name.replace('_', "/"); // "0_256" -> "0/256"
+
+            let referenced = read_sysfs_u64(&dir.join("referenced"))?;
+            let max_referenced = read_sysfs_u64(&dir.join("max_referenced")).unwrap_or(0);
+            let exclusive = read_sysfs_u64(&dir.join("exclusive")).unwrap_or(0);
+            let max_exclusive = read_sysfs_u64(&dir.join("max_exclusive")).unwrap_or(0);
+
+            Some(parsers::QgroupInfo {
+                qgroupid,
+                referenced,
+                exclusive,
+                max_referenced,
+                max_exclusive,
+            })
+        })
+        .collect()
+}
+
+/// Read a single u64 value from a sysfs file.
+fn read_sysfs_u64(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
 
 async fn run_lsblk(timeout_secs: u64) -> Result<LsblkOutput, BtrfsError> {
     let output = tokio::time::timeout(
@@ -314,133 +362,16 @@ async fn run_lsblk(timeout_secs: u64) -> Result<LsblkOutput, BtrfsError> {
     })
 }
 
-async fn run_subvol_list(
-    mount_point: &Path,
-    timeout_secs: u64,
-) -> Result<SubvolListOutput, BtrfsError> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        Command::new("btrfs")
-            .arg("subvolume")
-            .arg("list")
-            .arg("--format")
-            .arg("json")
-            .arg(mount_point)
-            .output(),
-    )
-    .await
-    .map_err(|_| BtrfsError::Timeout {
-        cmd: "btrfs subvolume list".to_owned(),
-        timeout_secs,
-    })?
-    .map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            BtrfsError::NotFound("btrfs".to_owned())
-        } else {
-            BtrfsError::Io(e)
-        }
-    })?;
-
-    if !output.status.success() {
-        return Err(BtrfsError::CommandFailed {
-            cmd: "btrfs subvolume list".to_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-
-    serde_json::from_slice(&output.stdout).map_err(|e| BtrfsError::ParseError {
-        context: "btrfs subvolume list".to_owned(),
-        detail: e.to_string(),
-    })
-}
-
-async fn run_qgroup_show(
-    mount_point: &Path,
-    timeout_secs: u64,
-) -> Result<Vec<QgroupEntry>, BtrfsError> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        Command::new("btrfs")
-            .arg("qgroup")
-            .arg("show")
-            .arg("--format")
-            .arg("json")
-            .arg(mount_point)
-            .output(),
-    )
-    .await
-    .map_err(|_| BtrfsError::Timeout {
-        cmd: "btrfs qgroup show".to_owned(),
-        timeout_secs,
-    })?
-    .map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            BtrfsError::NotFound("btrfs".to_owned())
-        } else {
-            BtrfsError::Io(e)
-        }
-    })?;
-
-    // Quotas may not be enabled; treat non-zero exit as empty (not a hard error).
-    if !output.status.success() {
-        return Ok(vec![]);
-    }
-
-    let parsed: QgroupShowOutput =
-        serde_json::from_slice(&output.stdout).map_err(|e| BtrfsError::ParseError {
-            context: "btrfs qgroup show".to_owned(),
-            detail: e.to_string(),
-        })?;
-    Ok(parsed.qgroup_show)
-}
-
-async fn run_fs_df(mount_point: &Path, timeout_secs: u64) -> Result<FsDfOutput, BtrfsError> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        Command::new("btrfs")
-            .arg("filesystem")
-            .arg("df")
-            .arg("--format")
-            .arg("json")
-            .arg(mount_point)
-            .output(),
-    )
-    .await
-    .map_err(|_| BtrfsError::Timeout {
-        cmd: "btrfs filesystem df".to_owned(),
-        timeout_secs,
-    })?
-    .map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            BtrfsError::NotFound("btrfs".to_owned())
-        } else {
-            BtrfsError::Io(e)
-        }
-    })?;
-
-    if !output.status.success() {
-        return Err(BtrfsError::CommandFailed {
-            cmd: "btrfs filesystem df".to_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-
-    serde_json::from_slice(&output.stdout).map_err(|e| BtrfsError::ParseError {
-        context: "btrfs filesystem df".to_owned(),
-        detail: e.to_string(),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
-    use crate::btrfs::types::{
-        FsDfEntry, FsDfOutput, LsblkDevice, QgroupEntry, SubvolEntry, SubvolListOutput,
-    };
+    use crate::btrfs::types::{LsblkDevice, MountInfo};
 
     fn make_lsblk_device(
         name: &str,
@@ -468,7 +399,7 @@ mod tests {
 
     #[test]
     fn test_collect_btrfs_devices_empty_list_returns_empty() {
-        let result = collect_btrfs_devices(&[]);
+        let result = collect_btrfs_devices(&[], None);
         assert!(result.is_empty());
     }
 
@@ -478,7 +409,7 @@ mod tests {
             make_lsblk_device("sda", Some("ext4"), None, None, None),
             make_lsblk_device("sdb", Some("xfs"), None, None, None),
         ];
-        let result = collect_btrfs_devices(&devs);
+        let result = collect_btrfs_devices(&devs, None);
         assert!(result.is_empty());
     }
 
@@ -488,20 +419,22 @@ mod tests {
             make_lsblk_device("sda1", Some("btrfs"), Some("aaaa-1111"), None, None),
             make_lsblk_device("sda2", Some("ext4"), None, None, None),
         ];
-        let result = collect_btrfs_devices(&devs);
+        let result = collect_btrfs_devices(&devs, None);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].name, "sda1");
+        assert_eq!(result[0].0.name, "sda1");
     }
 
     #[test]
-    fn test_collect_btrfs_devices_nested_partition_is_found() {
-        // Disk has no fstype, but a child partition is btrfs.
+    fn test_collect_btrfs_devices_nested_partition_inherits_parent_model() {
         let child = make_lsblk_device("sdc2", Some("btrfs"), Some("bbbb-2222"), None, None);
-        let disk = make_lsblk_device("sdc", None, None, None, Some(vec![child]));
+        let mut disk = make_lsblk_device("sdc", None, None, None, Some(vec![child]));
+        disk.model = Some("Generic SSD 1TB".to_owned());
         let devs = vec![disk];
-        let result = collect_btrfs_devices(&devs);
+        let result = collect_btrfs_devices(&devs, None);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].name, "sdc2");
+        assert_eq!(result[0].0.name, "sdc2");
+        // Partition has no model; it should inherit parent's model.
+        assert_eq!(result[0].1, Some("Generic SSD 1TB"));
     }
 
     #[test]
@@ -510,7 +443,7 @@ mod tests {
         let child2 = make_lsblk_device("sda2", Some("btrfs"), Some("uuid-2"), None, None);
         let disk = make_lsblk_device("sda", None, None, None, Some(vec![child1, child2]));
         let devs = vec![disk];
-        let result = collect_btrfs_devices(&devs);
+        let result = collect_btrfs_devices(&devs, None);
         assert_eq!(result.len(), 2);
     }
 
@@ -543,239 +476,140 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // compute_usage
+    // merge_subvolumes — MountInfo-based
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_compute_usage_empty_returns_zero() {
-        let df = FsDfOutput {
-            filesystem_df: vec![],
-        };
-        assert_eq!(compute_usage(&df), (0, 0));
-    }
-
-    #[test]
-    fn test_compute_usage_single_entry() {
-        let df = FsDfOutput {
-            filesystem_df: vec![FsDfEntry {
-                bg_type: "Data".to_owned(),
-                bg_profile: "single".to_owned(),
-                bg_used: 10 * (1 << 30),
-                bg_total: 20 * (1 << 30),
-            }],
-        };
-        let (total, used) = compute_usage(&df);
-        assert_eq!(total, 20 * (1 << 30));
-        assert_eq!(used, 10 * (1 << 30));
-    }
-
-    #[test]
-    fn test_compute_usage_sums_all_entries() {
-        let df = FsDfOutput {
-            filesystem_df: vec![
-                FsDfEntry {
-                    bg_type: "Data".to_owned(),
-                    bg_profile: "single".to_owned(),
-                    bg_used: 1000,
-                    bg_total: 2000,
-                },
-                FsDfEntry {
-                    bg_type: "Metadata".to_owned(),
-                    bg_profile: "DUP".to_owned(),
-                    bg_used: 500,
-                    bg_total: 1000,
-                },
-            ],
-        };
-        let (total, used) = compute_usage(&df);
-        assert_eq!(total, 3000);
-        assert_eq!(used, 1500);
-    }
-
-    // -----------------------------------------------------------------------
-    // merge_subvolumes — quota mapping and snapshot detection
-    // -----------------------------------------------------------------------
-
-    fn make_subvol_entry(
-        id: u64,
-        path: &str,
-        parent_uuid: Option<&str>,
-        readonly: bool,
-        uuid: Option<&str>,
-    ) -> SubvolEntry {
-        SubvolEntry {
-            id,
-            gen: 1,
-            top_level: 5,
-            path: path.to_owned(),
-            uuid: uuid.map(str::to_owned),
-            parent_uuid: parent_uuid.map(str::to_owned),
-            readonly,
-        }
-    }
-
-    fn make_qgroup_entry(
-        id: u64,
-        referenced: u64,
-        max_referenced: u64,
-        exclusive: u64,
-        max_exclusive: u64,
-    ) -> QgroupEntry {
-        QgroupEntry {
-            qgroupid: format!("0/{id}"),
-            referenced,
-            max_referenced,
-            exclusive,
-            max_exclusive,
-            path: None,
+    fn make_mount_info(
+        mount_point: &str,
+        device: &str,
+        subvol_path: Option<&str>,
+        subvol_id: Option<u64>,
+        compress: Option<&str>,
+    ) -> MountInfo {
+        MountInfo {
+            mount_point: PathBuf::from(mount_point),
+            fs_type: "btrfs".to_owned(),
+            device: device.to_owned(),
+            subvol_path: subvol_path.map(str::to_owned),
+            subvol_id,
+            compress: compress.map(str::to_owned),
+            super_options: String::new(),
         }
     }
 
     #[test]
     fn test_merge_subvolumes_empty_list_returns_empty() {
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![],
-        };
-        let result = merge_subvolumes("test-uuid", &subvol_list, &[], &PathBuf::from("/mnt"), &[]);
+        let result = merge_subvolumes("test-uuid", &[], &[]);
         assert!(result.is_empty());
     }
 
     #[test]
-    fn test_merge_subvolumes_quota_zero_max_maps_to_none() {
-        // max_referenced == 0 must become QuotaInfo.max_referenced = None.
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![make_subvol_entry(256, "home", None, false, Some("sv-uuid"))],
-        };
-        let qgroups = vec![make_qgroup_entry(256, 1_000_000, 0, 500_000, 0)];
+    fn test_merge_subvolumes_skips_entry_without_subvol_id() {
+        let m = make_mount_info("/mnt/x", "/dev/sda1", Some("/@x"), None, None);
+        let result = merge_subvolumes("uuid", &[&m], &[]);
+        assert!(result.is_empty(), "entry without subvol_id must be skipped");
+    }
 
-        let result = merge_subvolumes(
-            "fs-uuid",
-            &subvol_list,
-            &qgroups,
-            &PathBuf::from("/mnt"),
-            &[],
+    #[test]
+    fn test_merge_subvolumes_populates_id_and_mount_point() {
+        let m = make_mount_info(
+            "/home/user/data",
+            "/dev/sda1",
+            Some("/@data"),
+            Some(256),
+            None,
         );
+        let result = merge_subvolumes("fs-uuid", &[&m], &[]);
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].quota.max_referenced, None);
+        assert_eq!(result[0].id, 256);
+        assert_eq!(
+            result[0].mount_point,
+            Some(PathBuf::from("/home/user/data"))
+        );
+        assert!(result[0].is_mounted);
+    }
+
+    #[test]
+    fn test_merge_subvolumes_name_extracted_from_subvol_path() {
+        let m = make_mount_info(
+            "/mnt/docs",
+            "/dev/sda1",
+            Some("/@documents"),
+            Some(257),
+            None,
+        );
+        let result = merge_subvolumes("uuid", &[&m], &[]);
+        assert_eq!(result[0].name, "@documents");
+    }
+
+    #[test]
+    fn test_merge_subvolumes_fs_uuid_propagated() {
+        let m1 = make_mount_info("/mnt/a", "/dev/sda1", Some("/@a"), Some(256), None);
+        let m2 = make_mount_info("/mnt/b", "/dev/sda1", Some("/@b"), Some(257), None);
+        let result = merge_subvolumes("my-fs-uuid", &[&m1, &m2], &[]);
+        assert_eq!(result.len(), 2);
+        for sv in &result {
+            assert_eq!(sv.fs_uuid, "my-fs-uuid");
+        }
+    }
+
+    #[test]
+    fn test_merge_subvolumes_default_quota_when_no_qgroup_data() {
+        let m = make_mount_info("/mnt/x", "/dev/sda1", Some("/@x"), Some(300), None);
+        let result = merge_subvolumes("uuid", &[&m], &[]);
+        let quota = &result[0].quota;
+        assert_eq!(quota.referenced, 0);
+        assert_eq!(quota.max_referenced, None);
+        assert_eq!(quota.max_exclusive, None);
+    }
+
+    #[test]
+    fn test_merge_subvolumes_populates_quota_from_qgroup_data() {
+        let m = make_mount_info("/mnt/data", "/dev/sda1", Some("/@data"), Some(256), None);
+        let qgroups = vec![crate::btrfs::parsers::QgroupInfo {
+            qgroupid: "0/256".to_owned(),
+            referenced: 537_395_200_000,
+            exclusive: 537_395_200_000,
+            max_referenced: 536_870_912_000,
+            max_exclusive: 0,
+        }];
+        let result = merge_subvolumes("uuid", &[&m], &qgroups);
+        assert_eq!(result[0].quota.referenced, 537_395_200_000);
+        assert_eq!(result[0].quota.max_referenced, Some(536_870_912_000));
+        // max_exclusive == 0 maps to None
         assert_eq!(result[0].quota.max_exclusive, None);
     }
 
     #[test]
-    fn test_merge_subvolumes_quota_nonzero_max_maps_to_some() {
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![make_subvol_entry(300, "data", None, false, Some("sv2"))],
-        };
-        let qgroups = vec![make_qgroup_entry(
-            300,
-            512,
-            10_737_418_240,
-            256,
-            5_368_709_120,
-        )];
-
-        let result = merge_subvolumes(
-            "fs-uuid",
-            &subvol_list,
-            &qgroups,
-            &PathBuf::from("/mnt"),
-            &[],
-        );
-        assert_eq!(result[0].quota.max_referenced, Some(10_737_418_240));
-        assert_eq!(result[0].quota.max_exclusive, Some(5_368_709_120));
+    fn test_merge_subvolumes_all_non_snapshot_and_writable() {
+        // Without root we cannot detect snapshots or readonly state.
+        let m = make_mount_info("/mnt/snap", "/dev/sda1", Some("/@snap"), Some(400), None);
+        let result = merge_subvolumes("uuid", &[&m], &[]);
+        assert!(!result[0].is_snapshot);
+        assert!(!result[0].is_readonly);
+        assert!(result[0].parent_uuid.is_none());
     }
 
     #[test]
-    fn test_merge_subvolumes_no_matching_qgroup_uses_default_quota() {
-        // When no qgroup entry matches, QuotaInfo should be the Default (all zeros/None).
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![make_subvol_entry(999, "orphan", None, false, Some("sv3"))],
-        };
-
-        let result = merge_subvolumes("fs-uuid", &subvol_list, &[], &PathBuf::from("/mnt"), &[]);
-        assert_eq!(result[0].quota.referenced, 0);
-        assert_eq!(result[0].quota.max_referenced, None);
-    }
-
-    #[test]
-    fn test_merge_subvolumes_snapshot_detection_requires_parent_uuid_and_readonly() {
-        // is_snapshot = parent_uuid.is_some() && readonly
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![
-                // readonly + parent_uuid → snapshot
-                make_subvol_entry(
-                    400,
-                    "@snap/home-20260101",
-                    Some("parent-uuid"),
-                    true,
-                    Some("s1"),
-                ),
-                // readonly but no parent_uuid → NOT a snapshot (could be a readonly subvol)
-                make_subvol_entry(401, "readonly-subvol", None, true, Some("s2")),
-                // parent_uuid but not readonly → NOT a snapshot (writable child)
-                make_subvol_entry(
-                    402,
-                    "writable-child",
-                    Some("parent-uuid"),
-                    false,
-                    Some("s3"),
-                ),
-                // neither → NOT a snapshot
-                make_subvol_entry(403, "regular", None, false, Some("s4")),
-            ],
-        };
-
-        let result = merge_subvolumes("fs-uuid", &subvol_list, &[], &PathBuf::from("/mnt"), &[]);
-        assert!(
-            result[0].is_snapshot,
-            "readonly + parent_uuid should be snapshot"
-        );
-        assert!(
-            !result[1].is_snapshot,
-            "readonly without parent_uuid is not a snapshot"
-        );
-        assert!(
-            !result[2].is_snapshot,
-            "parent_uuid without readonly is not a snapshot"
-        );
-        assert!(!result[3].is_snapshot, "regular subvol is not a snapshot");
-    }
-
-    #[test]
-    fn test_merge_subvolumes_name_extracted_from_last_path_component() {
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![
-                make_subvol_entry(500, "@snapshots/home-snap-2026", None, false, Some("s5")),
-                make_subvol_entry(501, "toplevel", None, false, Some("s6")),
-            ],
-        };
-
-        let result = merge_subvolumes("fs-uuid", &subvol_list, &[], &PathBuf::from("/mnt"), &[]);
-        assert_eq!(result[0].name, "home-snap-2026");
-        assert_eq!(result[1].name, "toplevel");
-    }
-
-    #[test]
-    fn test_merge_subvolumes_uuid_defaults_to_empty_string_when_absent() {
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![make_subvol_entry(600, "no-uuid-subvol", None, false, None)],
-        };
-
-        let result = merge_subvolumes("fs-uuid", &subvol_list, &[], &PathBuf::from("/mnt"), &[]);
+    fn test_merge_subvolumes_uuid_empty_string() {
+        let m = make_mount_info("/mnt/x", "/dev/sda1", Some("/@x"), Some(256), None);
+        let result = merge_subvolumes("uuid", &[&m], &[]);
         assert_eq!(result[0].uuid, "");
     }
 
     #[test]
-    fn test_merge_subvolumes_fs_uuid_propagated_to_each_subvolume() {
-        let subvol_list = SubvolListOutput {
-            subvolume_list: vec![
-                make_subvol_entry(700, "a", None, false, Some("s7")),
-                make_subvol_entry(701, "b", None, false, Some("s8")),
-            ],
-        };
+    fn test_merge_subvolumes_generation_zero_sentinel() {
+        let m = make_mount_info("/mnt/x", "/dev/sda1", Some("/@x"), Some(256), None);
+        let result = merge_subvolumes("uuid", &[&m], &[]);
+        assert_eq!(result[0].generation, 0);
+    }
 
-        let result = merge_subvolumes("my-fs-uuid", &subvol_list, &[], &PathBuf::from("/mnt"), &[]);
-        for sv in &result {
-            assert_eq!(sv.fs_uuid, "my-fs-uuid");
-        }
+    #[test]
+    fn test_merge_subvolumes_fallback_name_from_mount_point() {
+        // When subvol_path is absent, path falls back to mount_point string.
+        let m = make_mount_info("/mnt/fallback", "/dev/sda1", None, Some(500), None);
+        let result = merge_subvolumes("uuid", &[&m], &[]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].name, "fallback");
     }
 }

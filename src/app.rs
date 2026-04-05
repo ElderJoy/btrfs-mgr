@@ -138,11 +138,13 @@ pub enum ConfirmAction {
 // Message
 // ---------------------------------------------------------------------------
 
-/// Direction for subvolume list navigation.
+/// Direction for subvolume list and filesystem navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavDirection {
     Up,
     Down,
+    NextFs,
+    PrevFs,
 }
 
 /// All messages that flow through the TEA update loop.
@@ -288,14 +290,31 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
         Message::Tick => Command::None,
 
         Message::Navigate(direction) => {
-            let sv_count = state.current_fs_subvol_count();
-            if sv_count > 0 {
-                match direction {
-                    NavDirection::Down => {
+            match direction {
+                NavDirection::Down => {
+                    let sv_count = state.current_fs_subvol_count();
+                    if sv_count > 0 {
                         state.selected_sv_idx = (state.selected_sv_idx + 1).min(sv_count - 1);
                     }
-                    NavDirection::Up => {
+                }
+                NavDirection::Up => {
+                    let sv_count = state.current_fs_subvol_count();
+                    if sv_count > 0 {
                         state.selected_sv_idx = state.selected_sv_idx.saturating_sub(1);
+                    }
+                }
+                NavDirection::NextFs => {
+                    if !state.filesystems.is_empty() {
+                        state.selected_fs_idx =
+                            (state.selected_fs_idx + 1) % state.filesystems.len();
+                        state.selected_sv_idx = 0;
+                    }
+                }
+                NavDirection::PrevFs => {
+                    if !state.filesystems.is_empty() {
+                        let len = state.filesystems.len();
+                        state.selected_fs_idx = (state.selected_fs_idx + len - 1) % len;
+                        state.selected_sv_idx = 0;
                     }
                 }
             }
@@ -312,15 +331,20 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
             state.loading = false;
             match result {
                 Ok(filesystems) => {
-                    // Keep selection in bounds after reload.
+                    // Clamp selection indices to stay in bounds after reload.
                     if state.selected_fs_idx >= filesystems.len() {
                         state.selected_fs_idx = filesystems.len().saturating_sub(1);
+                    }
+                    let sv_count = filesystems
+                        .get(state.selected_fs_idx)
+                        .map(|fs| fs.subvolumes.len())
+                        .unwrap_or(0);
+                    if state.selected_sv_idx >= sv_count {
+                        state.selected_sv_idx = sv_count.saturating_sub(1);
                     }
                     state.filesystems = filesystems;
                     state.status_message = None;
                     state.error_message = None;
-                    // Reset subvolume selection when filesystem list changes.
-                    state.selected_sv_idx = 0;
                 }
                 Err(err) => {
                     state.error_message = Some(format!("Failed to load data: {err}"));

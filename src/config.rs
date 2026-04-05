@@ -103,18 +103,21 @@ fn env_path(var: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Mutex to serialize tests that mutate environment variables.
+    /// `cargo test` runs tests in parallel within a single process,
+    /// so concurrent env mutations cause data races.
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Set / clear environment variables for the duration of a single test.
     ///
     /// `vars` is a slice of `(key, value)` pairs where `value = None` means
     /// "remove this variable".  The original values are restored after `f`
     /// returns so subsequent tests in the same process are not affected.
-    ///
-    /// nextest runs each test in a separate process, so there is no need for a
-    /// mutex even though env mutation is process-global.
     fn with_env<F, R>(vars: &[(&'static str, Option<&'static str>)], f: F) -> R
     where
         F: FnOnce() -> R,
     {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         // Save current values so we can restore them.
         let saved: Vec<(&str, Option<String>)> = vars
             .iter()

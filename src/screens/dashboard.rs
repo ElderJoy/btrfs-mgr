@@ -9,7 +9,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, TableState},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table},
     Frame,
 };
 
@@ -39,8 +39,11 @@ pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
 
 /// Handle a key event on the dashboard. Returns `Some(Message)` if consumed.
 pub fn handle_key(_state: &AppState, key: KeyEvent) -> Option<Message> {
-    // Ignore modifier-augmented keys except plain inputs.
-    if !key.modifiers.is_empty() && key.modifiers != KeyModifiers::SHIFT {
+    // Ignore modifier-augmented keys except Shift (for Shift+Tab, uppercase).
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
         return None;
     }
 
@@ -48,6 +51,10 @@ pub fn handle_key(_state: &AppState, key: KeyEvent) -> Option<Message> {
         // Navigation — routed through TEA update loop
         KeyCode::Char('j') | KeyCode::Down => Some(Message::Navigate(NavDirection::Down)),
         KeyCode::Char('k') | KeyCode::Up => Some(Message::Navigate(NavDirection::Up)),
+
+        // Switch filesystem section
+        KeyCode::Tab => Some(Message::Navigate(NavDirection::NextFs)),
+        KeyCode::BackTab => Some(Message::Navigate(NavDirection::PrevFs)),
 
         // Refresh data
         KeyCode::Char('r') | KeyCode::Char('R') => Some(Message::Refresh),
@@ -73,7 +80,7 @@ fn render_main(state: &AppState, frame: &mut Frame, area: Rect) {
         let msg = Paragraph::new(
             "No mounted btrfs filesystems found.\n\nMake sure at least one btrfs filesystem is mounted.",
         )
-        .style(Style::default().fg(Color::DarkGray));
+        .style(Style::default().fg(Color::Rgb(80, 80, 80)));
         frame.render_widget(msg, area);
         return;
     }
@@ -114,11 +121,11 @@ fn render_filesystem_block(
     let border_style = if is_selected {
         Style::default().fg(Color::Cyan)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(Color::Rgb(80, 80, 80))
     };
 
     let title = format!(
-        " {} ({}) — {} ",
+        " {} ({}) - {} ",
         fs.label,
         shorten_path(state, &fs.device_path),
         fs.device_model
@@ -144,28 +151,48 @@ fn render_filesystem_block(
 
 fn render_usage_bar(frame: &mut Frame, area: Rect, fs: &Filesystem) {
     let ratio = if fs.total_bytes > 0 {
-        fs.used_bytes as f64 / fs.total_bytes as f64
+        (fs.used_bytes as f64 / fs.total_bytes as f64).clamp(0.0, 1.0)
     } else {
         0.0
     };
     let percent = (ratio * 100.0) as u16;
-
-    // Color thresholds per architecture spec:
-    //   <60% → green, 60-80% → yellow, >80% → red
     let color = usage_color(ratio);
 
     let label = format!(
-        "{} used / {} total ({percent}%)",
+        "{} used / {} total ({}%)",
         format_bytes(fs.used_bytes),
         format_bytes(fs.total_bytes),
+        percent,
     );
 
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(color))
-        .ratio(ratio.clamp(0.0, 1.0))
-        .label(label);
+    // Render using background-colored spaces instead of Gauge's block
+    // characters, which cause glyph-width artifacts in some terminals.
+    let bar_width = area.width as usize;
+    let filled = ((bar_width as f64) * ratio).round() as usize;
+    let empty = bar_width.saturating_sub(filled);
 
-    frame.render_widget(gauge, area);
+    let filled_str: String = " ".repeat(filled);
+    let empty_str: String = " ".repeat(empty);
+
+    let bar_line = Line::from(vec![
+        Span::styled(filled_str, Style::default().bg(color)),
+        Span::styled(empty_str, Style::default().bg(Color::Rgb(80, 80, 80))),
+    ]);
+
+    // Use a 2-row layout: bar on top, label below
+    if area.height >= 2 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area);
+        frame.render_widget(Paragraph::new(bar_line), chunks[0]);
+        frame.render_widget(
+            Paragraph::new(label).alignment(ratatui::layout::Alignment::Center),
+            chunks[1],
+        );
+    } else {
+        frame.render_widget(Paragraph::new(bar_line), area);
+    }
 }
 
 fn render_subvolume_table(
@@ -193,21 +220,14 @@ fn render_subvolume_table(
         .iter()
         .enumerate()
         .map(|(idx, sv)| {
-            let is_row_selected = is_selected_fs && idx == selected_sv_idx;
-            let row_style = if is_row_selected {
-                Style::default().bg(Color::DarkGray).fg(Color::White)
-            } else {
-                Style::default()
-            };
-
             let quota_str = match sv.quota.max_referenced {
                 Some(limit) => format_bytes(limit),
-                None => "—".to_owned(),
+                None => "-".to_owned(),
             };
             let ref_str = if sv.quota.referenced > 0 {
                 format_bytes(sv.quota.referenced)
             } else {
-                "—".to_owned()
+                "-".to_owned()
             };
 
             let mut flags = Vec::new();
@@ -221,19 +241,24 @@ fn render_subvolume_table(
                 flags.push("mnt");
             }
             let flags_str = if flags.is_empty() {
-                "—".to_owned()
+                "-".to_owned()
             } else {
                 flags.join(" ")
             };
 
-            Row::new(vec![
+            let row = Row::new(vec![
                 Cell::from(sv.id.to_string()),
-                Cell::from(sv.path.clone()),
+                Cell::from(sv.path.as_str()),
                 Cell::from(ref_str),
                 Cell::from(quota_str),
                 Cell::from(flags_str),
-            ])
-            .style(row_style)
+            ]);
+
+            if is_selected_fs && idx == selected_sv_idx {
+                row.style(Style::default().bg(Color::Rgb(80, 80, 80)).fg(Color::White))
+            } else {
+                row
+            }
         })
         .collect();
 
@@ -245,20 +270,10 @@ fn render_subvolume_table(
         Constraint::Length(12), // Flags
     ];
 
-    let table = Table::new(rows, widths)
-        .header(header)
-        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
-
-    if is_selected_fs {
-        let mut table_state = TableState::default();
-        if !fs.subvolumes.is_empty() {
-            table_state.select(Some(selected_sv_idx));
-        }
-        frame.render_stateful_widget(table, area, &mut table_state);
-    } else {
-        // Render non-selected filesystem tables without a selection highlight.
-        frame.render_widget(table, area);
-    }
+    // Use plain render (not stateful) to avoid highlight_spacing column
+    // allocation that causes rendering artifacts in some terminals.
+    let table = Table::new(rows, widths).header(header);
+    frame.render_widget(table, area);
 }
 
 // ---------------------------------------------------------------------------
@@ -293,17 +308,22 @@ fn render_status_bar(state: &AppState, frame: &mut Frame, area: Rect) {
 }
 
 fn render_help_bar(frame: &mut Frame, area: Rect) {
-    let keys = vec![(" j/k ", "navigate"), (" r ", "refresh"), (" q ", "quit")];
+    let keys = vec![
+        (" Up/Dn ", "navigate"),
+        (" Tab ", "switch disk"),
+        (" r ", "refresh"),
+        (" q ", "quit"),
+    ];
 
     let mut spans: Vec<Span> = Vec::new();
     for (key, desc) in keys {
         spans.push(Span::styled(
             key,
-            Style::default().bg(Color::DarkGray).fg(Color::White),
+            Style::default().bg(Color::Rgb(80, 80, 80)).fg(Color::White),
         ));
         spans.push(Span::styled(
             format!(" {desc}  "),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::Rgb(80, 80, 80)),
         ));
     }
 
