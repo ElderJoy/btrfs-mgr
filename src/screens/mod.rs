@@ -8,7 +8,9 @@ use crate::app::{AppState, Message};
 pub mod change_quota;
 pub mod create_subvol;
 pub mod dashboard;
-pub mod remove_subvol;
+pub mod mount_subvol;
+pub mod purge_subvol;
+pub mod unmount_subvol;
 
 /// All screens in the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -18,7 +20,11 @@ pub enum Screen {
     Dashboard,
     ChangeQuota,
     CreateSubvolume,
-    RemoveSubvolume,
+    UnmountSubvolume,
+    /// Permanently delete an unmounted subvolume (type-name confirmation). Implemented in Phase 3.
+    PurgeSubvolume,
+    /// Mount an unmounted subvolume at a new or restored mount point. Implemented in Phase 4.
+    MountSubvolume,
     Snapshots,
     Compression,
     Health,
@@ -33,7 +39,9 @@ pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
         Screen::Dashboard => dashboard::render(state, frame, area),
         Screen::ChangeQuota => change_quota::render(state, frame, area),
         Screen::CreateSubvolume => create_subvol::render(state, frame, area),
-        Screen::RemoveSubvolume => remove_subvol::render(state, frame, area),
+        Screen::UnmountSubvolume => unmount_subvol::render(state, frame, area),
+        Screen::PurgeSubvolume => purge_subvol::render(state, frame, area),
+        Screen::MountSubvolume => mount_subvol::render(state, frame, area),
         // Remaining screens are implemented in later phases.
         _ => render_placeholder(state.active_screen, frame, area),
     }
@@ -47,7 +55,9 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
         Screen::Dashboard => dashboard::handle_key(state, key),
         Screen::ChangeQuota => change_quota::handle_key(state, key),
         Screen::CreateSubvolume => create_subvol::handle_key(state, key),
-        Screen::RemoveSubvolume => remove_subvol::handle_key(state, key),
+        Screen::UnmountSubvolume => unmount_subvol::handle_key(state, key),
+        Screen::PurgeSubvolume => purge_subvol::handle_key(state, key),
+        Screen::MountSubvolume => mount_subvol::handle_key(state, key),
         _ => None,
     }
 }
@@ -95,7 +105,9 @@ fn render_placeholder(screen: Screen, frame: &mut Frame, area: Rect) {
         Screen::Dashboard
         | Screen::ChangeQuota
         | Screen::CreateSubvolume
-        | Screen::RemoveSubvolume => {
+        | Screen::UnmountSubvolume
+        | Screen::PurgeSubvolume
+        | Screen::MountSubvolume => {
             unreachable!("screen {screen:?} has a dedicated renderer")
         }
     };

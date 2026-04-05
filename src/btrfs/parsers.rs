@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use crate::btrfs::types::{FsDfEntry, MountInfo};
+use crate::btrfs::types::{FsDfEntry, MountInfo, SubvolListEntry};
 use crate::model::{CompStats, ScrubInfo, ScrubStatus};
 
 /// Error type for parser failures.
@@ -191,6 +191,109 @@ pub fn parse_qgroup_show(output: &str) -> Vec<QgroupInfo> {
             })
         })
         .collect()
+}
+
+/// Parse `btrfs subvolume list -u <mount_point>` text output.
+///
+/// Each line has the labeled token-pair format:
+/// ```text
+/// ID 256 gen 51184 top level 5 uuid 48dab75c-07b7-5343-af71-c0c2ed57486a path @home
+/// ```
+///
+/// Tokens are parsed as key-value pairs: when a token matches a known label
+/// (`ID`, `gen`, `top`, `uuid`, `path`), the following token(s) are consumed
+/// as the value. The `path` label consumes the rest of the line to support
+/// subvolume paths that contain spaces.
+///
+/// Lines that do not start with `ID` are silently skipped (e.g. blank lines or
+/// any header output that btrfs-progs might prepend in future versions).
+pub fn parse_subvol_list(output: &str) -> Vec<SubvolListEntry> {
+    output.lines().filter_map(parse_subvol_list_line).collect()
+}
+
+/// Parse a single `btrfs subvolume list -u` line.
+///
+/// Returns `None` for blank lines, lines that don't start with `ID`, or lines
+/// that are missing required fields.
+fn parse_subvol_list_line(line: &str) -> Option<SubvolListEntry> {
+    let line = line.trim();
+
+    // Data lines start with the "ID" label.
+    if !line.starts_with("ID ") && line != "ID" {
+        return None;
+    }
+
+    let mut id: Option<u64> = None;
+    let mut generation: Option<u64> = None;
+    let mut top_level_id: Option<u64> = None;
+    let mut uuid: Option<String> = None;
+
+    // We split only up to the "path" label; everything after "path " is the
+    // path verbatim (to handle subvolume paths that contain spaces).
+    let (before_path, path) = if let Some(idx) = find_path_label_offset(line) {
+        (
+            &line[..idx],
+            Some(line[idx + "path ".len()..].trim().to_owned()),
+        )
+    } else {
+        (line, None)
+    };
+
+    // Parse the tokens before "path".
+    let mut tokens = before_path.split_whitespace();
+    while let Some(token) = tokens.next() {
+        match token {
+            "ID" => {
+                if let Some(val) = tokens.next() {
+                    id = val.parse::<u64>().ok();
+                }
+            }
+            "gen" => {
+                if let Some(val) = tokens.next() {
+                    generation = val.parse::<u64>().ok();
+                }
+            }
+            "top" => {
+                // "top level <n>" — consume the "level" keyword then the value.
+                let next = tokens.next()?;
+                if next != "level" {
+                    return None;
+                }
+                if let Some(val) = tokens.next() {
+                    top_level_id = val.parse::<u64>().ok();
+                }
+            }
+            "uuid" => {
+                if let Some(val) = tokens.next() {
+                    uuid = Some(val.to_owned());
+                }
+            }
+            _ => {
+                // Unknown token — skip. This tolerates future btrfs-progs additions.
+            }
+        }
+    }
+
+    Some(SubvolListEntry {
+        id: id?,
+        generation: generation.unwrap_or(0),
+        top_level_id: top_level_id.unwrap_or(0),
+        uuid: uuid.unwrap_or_default(),
+        path: path.unwrap_or_default(),
+    })
+}
+
+/// Find the byte offset of the ` path ` label in a `btrfs subvolume list -u` line.
+///
+/// The label must appear as a whole word between spaces (not inside a UUID).
+/// We search for ` path ` (space on both sides) to avoid matching UUID hex that
+/// ends in "path" by coincidence — UUIDs are hex-only so this cannot happen,
+/// but the space-bounded search is more robust.
+fn find_path_label_offset(line: &str) -> Option<usize> {
+    // We look for " path " but want to return the offset of "path " (without the
+    // leading space), so we add 1 to any match of " path ".
+    let needle = " path ";
+    line.find(needle).map(|pos| pos + 1)
 }
 
 /// Parse `btrfs filesystem df --raw` text output into a list of [`FsDfEntry`] values.
@@ -577,5 +680,145 @@ GlobalReserve, single: total=402784256, used=0";
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].bg_total, 1000);
         assert_eq!(entries[0].bg_used, 500);
+    }
+
+    // -----------------------------------------------------------------------
+    // parse_subvol_list
+    // -----------------------------------------------------------------------
+
+    // Real-world output from `btrfs subvolume list -u` on a typical @/@home setup.
+    const SAMPLE_SUBVOL_LIST: &str = "\
+ID 256 gen 51184 top level 5 uuid 48dab75c-07b7-5343-af71-c0c2ed57486a path @
+ID 257 gen 51185 top level 5 uuid a38aca56-6d40-6445-a93b-06d7174c6727 path @home
+ID 258 gen 49200 top level 5 uuid c1234567-0000-1111-2222-333344445555 path @dev
+ID 259 gen 48000 top level 5 uuid d9876543-aaaa-bbbb-cccc-ddddeeeeffff path @media";
+
+    #[test]
+    fn parse_subvol_list_returns_all_entries() {
+        let result = parse_subvol_list(SAMPLE_SUBVOL_LIST);
+        assert_eq!(result.len(), 4);
+    }
+
+    #[test]
+    fn parse_subvol_list_parses_id() {
+        let result = parse_subvol_list(SAMPLE_SUBVOL_LIST);
+        assert_eq!(result[0].id, 256);
+        assert_eq!(result[1].id, 257);
+        assert_eq!(result[3].id, 259);
+    }
+
+    #[test]
+    fn parse_subvol_list_parses_generation() {
+        let result = parse_subvol_list(SAMPLE_SUBVOL_LIST);
+        assert_eq!(result[0].generation, 51184);
+        assert_eq!(result[1].generation, 51185);
+    }
+
+    #[test]
+    fn parse_subvol_list_parses_top_level_id() {
+        let result = parse_subvol_list(SAMPLE_SUBVOL_LIST);
+        // All entries in the sample have top level 5 (filesystem root).
+        for entry in &result {
+            assert_eq!(entry.top_level_id, 5);
+        }
+    }
+
+    #[test]
+    fn parse_subvol_list_parses_uuid() {
+        let result = parse_subvol_list(SAMPLE_SUBVOL_LIST);
+        assert_eq!(result[0].uuid, "48dab75c-07b7-5343-af71-c0c2ed57486a");
+        assert_eq!(result[1].uuid, "a38aca56-6d40-6445-a93b-06d7174c6727");
+    }
+
+    #[test]
+    fn parse_subvol_list_parses_path() {
+        let result = parse_subvol_list(SAMPLE_SUBVOL_LIST);
+        assert_eq!(result[0].path, "@");
+        assert_eq!(result[1].path, "@home");
+        assert_eq!(result[2].path, "@dev");
+    }
+
+    #[test]
+    fn parse_subvol_list_empty_input_returns_empty() {
+        assert!(parse_subvol_list("").is_empty());
+    }
+
+    #[test]
+    fn parse_subvol_list_skips_blank_lines() {
+        let input =
+            "\nID 256 gen 100 top level 5 uuid aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee path @\n\n";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 1);
+    }
+
+    #[test]
+    fn parse_subvol_list_skips_non_id_lines() {
+        // A header line or other text must be silently ignored.
+        let input = "at subvolume /\nID 256 gen 100 top level 5 uuid aaaaaaaa-0000-0000-0000-000000000000 path @";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, 256);
+    }
+
+    #[test]
+    fn parse_subvol_list_handles_path_with_space() {
+        // Subvolume paths containing spaces must be captured fully.
+        let input =
+            "ID 260 gen 100 top level 5 uuid ffffffff-0000-0000-0000-000000000000 path my subvol";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "my subvol");
+    }
+
+    #[test]
+    fn parse_subvol_list_handles_nested_path() {
+        let input = "ID 261 gen 200 top level 256 uuid 11111111-2222-3333-4444-555555555555 path @/nested/sub";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, "@/nested/sub");
+        assert_eq!(result[0].top_level_id, 256);
+    }
+
+    #[test]
+    fn parse_subvol_list_missing_uuid_defaults_to_empty() {
+        // A line that has no uuid field produces uuid = "".
+        let input = "ID 262 gen 300 top level 5 path @bare";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].uuid, "");
+        assert_eq!(result[0].path, "@bare");
+    }
+
+    #[test]
+    fn parse_subvol_list_missing_gen_defaults_to_zero() {
+        let input = "ID 263 top level 5 uuid 00000000-0000-0000-0000-000000000000 path @x";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].generation, 0);
+    }
+
+    #[test]
+    fn parse_subvol_list_single_entry() {
+        let input = "ID 256 gen 51184 top level 5 uuid 48dab75c-07b7-5343-af71-c0c2ed57486a path @";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 1);
+        let e = &result[0];
+        assert_eq!(e.id, 256);
+        assert_eq!(e.generation, 51184);
+        assert_eq!(e.top_level_id, 5);
+        assert_eq!(e.uuid, "48dab75c-07b7-5343-af71-c0c2ed57486a");
+        assert_eq!(e.path, "@");
+    }
+
+    #[test]
+    fn parse_subvol_list_real_world_multi_filesystem() {
+        // Simulates output mixing multiple top-level IDs (nested subvolumes).
+        let input = "\
+ID 256 gen 1000 top level 5 uuid aaaaaaaa-1111-2222-3333-444444444444 path @
+ID 257 gen 2000 top level 256 uuid bbbbbbbb-5555-6666-7777-888888888888 path @/snapshots/2026-01-01";
+        let result = parse_subvol_list(input);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[1].top_level_id, 256);
+        assert_eq!(result[1].path, "@/snapshots/2026-01-01");
     }
 }

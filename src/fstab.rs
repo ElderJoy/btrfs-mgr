@@ -193,6 +193,85 @@ impl FstabEditor {
             .collect()
     }
 
+    /// Find the first soft-removed entry whose `subvol=` mount option matches `subvol_name`.
+    ///
+    /// Scans all [`FstabLine::Comment`] lines that start with [`REMOVED_PREFIX`],
+    /// strips the prefix, re-parses the remainder as a six-field fstab entry, then
+    /// checks whether the `options` field contains `subvol=<name>` or `subvol=/<name>`.
+    ///
+    /// Returns `Some(entry)` for the first match found, or `None` if no match exists.
+    /// The returned entry has been re-parsed from the comment — it is a value copy,
+    /// not a reference into `self.lines`.
+    #[allow(dead_code)] // used in Phase 3 MountSubvolume to recover last mount point from commented fstab entry
+    pub fn find_commented_by_subvol_name(&self, subvol_name: &str) -> Option<FstabEntry> {
+        // Build the two needle forms: `subvol=@home` and `subvol=/@home`.
+        let plain_needle = format!("subvol={subvol_name}");
+        let slash_needle = format!("subvol=/{subvol_name}");
+
+        for line in &self.lines {
+            let FstabLine::Comment(raw) = line else {
+                continue;
+            };
+            let Some(remainder) = raw.strip_prefix(REMOVED_PREFIX) else {
+                continue;
+            };
+            // Re-parse the original fstab line text.
+            let Ok(FstabLine::Entry(entry)) = parse_line(remainder, 0) else {
+                continue;
+            };
+            // Check whether any comma-separated option matches either needle.
+            let matched = entry.options.split(',').any(|opt| {
+                let opt = opt.trim();
+                opt == plain_needle || opt == slash_needle
+            });
+            if matched {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Restore the first soft-removed entry whose mount point matches `mount_point`.
+    ///
+    /// Finds the first [`FstabLine::Comment`] that starts with [`REMOVED_PREFIX`]
+    /// and, when re-parsed, has `mount_point == mount_point`. Replaces it in-place
+    /// with a [`FstabLine::Entry`].
+    ///
+    /// Returns [`FstabError::EntryNotFound`] if no matching commented entry exists.
+    #[allow(dead_code)] // used in Phase 3 MountSubvolume to restore a commented-out fstab entry
+    pub fn uncomment_entry(&mut self, mount_point: &str) -> Result<(), FstabError> {
+        let pos = self.lines.iter().position(|line| {
+            let FstabLine::Comment(raw) = line else {
+                return false;
+            };
+            let Some(remainder) = raw.strip_prefix(REMOVED_PREFIX) else {
+                return false;
+            };
+            matches!(
+                parse_line(remainder, 0),
+                Ok(FstabLine::Entry(ref e)) if e.mount_point == mount_point
+            )
+        });
+
+        let idx = pos.ok_or_else(|| FstabError::EntryNotFound(mount_point.to_owned()))?;
+
+        // Re-parse to get the FstabEntry.  The position was found above, so the
+        // line is guaranteed to be a parseable comment with REMOVED_PREFIX.
+        if let FstabLine::Comment(raw) = &self.lines[idx] {
+            let remainder = raw
+                .strip_prefix(REMOVED_PREFIX)
+                .expect("invariant: REMOVED_PREFIX was matched in position search above");
+            if let Ok(FstabLine::Entry(entry)) = parse_line(remainder, 0) {
+                self.lines[idx] = FstabLine::Entry(entry);
+                return Ok(());
+            }
+        }
+
+        // Should be unreachable given the position search above, but report a
+        // clean error rather than silently succeeding with no change.
+        Err(FstabError::EntryNotFound(mount_point.to_owned()))
+    }
+
     /// Detect the whitespace separator style used by existing sibling entries for the
     /// same filesystem UUID. Falls back to a single tab if no sibling is found.
     fn detect_format(&self, uuid: &str) -> FstabFormat {
@@ -245,6 +324,17 @@ impl FstabEditor {
         out
     }
 }
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Prefix added by [`FstabEditor::comment_out()`] when soft-removing an entry.
+///
+/// The full original line is preserved after this prefix, allowing the entry to
+/// be recovered by [`FstabEditor::find_commented_by_subvol_name()`].
+#[allow(dead_code)] // used by find_commented_by_subvol_name and uncomment_entry (Phase 3 MountSubvolume)
+pub const REMOVED_PREFIX: &str = "#REMOVED# ";
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -733,10 +823,12 @@ UUID=bbb\t/home\tbtrfs\tdefaults\t0\t0
         let content = "# /etc/fstab: static file system information.\n# <file system> <mount point> <type> <options> <dump> <pass>\n";
         let f = temp_fstab(content);
         let editor = FstabEditor::load(f.path()).unwrap();
-        assert!(editor
-            .lines
-            .iter()
-            .all(|l| !matches!(l, FstabLine::Entry(_))));
+        assert!(
+            editor
+                .lines
+                .iter()
+                .all(|l| !matches!(l, FstabLine::Entry(_)))
+        );
         assert_eq!(editor.find_by_uuid("anything").len(), 0);
     }
 
@@ -994,5 +1086,132 @@ UUID=bbb\t/home\tbtrfs\tdefaults\t0\t0
         };
         let msg = e.to_string();
         assert!(msg.contains("42"));
+    }
+
+    // -----------------------------------------------------------------------
+    // FstabEditor::find_commented_by_subvol_name
+    // -----------------------------------------------------------------------
+
+    // Helper: build a fstab with one active entry and one commented-out entry.
+    fn fstab_with_commented_entry(commented_options: &str, mount_point: &str) -> FstabEditor {
+        // Build the raw comment line the way comment_out() would produce it.
+        let raw_entry = format!("UUID=aaa\t{mount_point}\tbtrfs\t{commented_options}\t0\t0");
+        let comment_line = format!("{REMOVED_PREFIX}{raw_entry}");
+        let content = format!("UUID=bbb\t/other\tbtrfs\tsubvol=/@other\t0\t0\n{comment_line}\n");
+        let f = temp_fstab(&content);
+        FstabEditor::load(f.path()).unwrap()
+    }
+
+    #[test]
+    fn find_commented_by_subvol_name_finds_plain_form() {
+        // "subvol=@home" (without leading slash in the options)
+        let editor = fstab_with_commented_entry("subvol=@home,compress=zstd:3", "/home");
+        let result = editor.find_commented_by_subvol_name("@home");
+        assert!(result.is_some(), "should find entry with subvol=@home");
+        let entry = result.unwrap();
+        assert_eq!(entry.mount_point, "/home");
+    }
+
+    #[test]
+    fn find_commented_by_subvol_name_finds_slash_form() {
+        // "subvol=/@dev" (with leading slash — common in real-world fstabs)
+        let editor = fstab_with_commented_entry("subvol=/@dev,noatime", "/home/user/dev");
+        let result = editor.find_commented_by_subvol_name("@dev");
+        assert!(result.is_some(), "should find entry with subvol=/@dev");
+    }
+
+    #[test]
+    fn find_commented_by_subvol_name_returns_none_when_no_match() {
+        let editor = fstab_with_commented_entry("subvol=/@home", "/home");
+        let result = editor.find_commented_by_subvol_name("@missing");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn find_commented_by_subvol_name_returns_none_on_empty_fstab() {
+        let f = temp_fstab("# no entries\n");
+        let editor = FstabEditor::load(f.path()).unwrap();
+        assert!(editor.find_commented_by_subvol_name("@home").is_none());
+    }
+
+    #[test]
+    fn find_commented_by_subvol_name_ignores_active_entries() {
+        // An active (non-commented) entry must NOT be returned.
+        let content = "UUID=aaa\t/home\tbtrfs\tsubvol=/@home\t0\t0\n";
+        let f = temp_fstab(content);
+        let editor = FstabEditor::load(f.path()).unwrap();
+        let result = editor.find_commented_by_subvol_name("@home");
+        assert!(
+            result.is_none(),
+            "active entries must not be returned by find_commented_by_subvol_name"
+        );
+    }
+
+    #[test]
+    fn find_commented_by_subvol_name_returns_first_match() {
+        // Two commented entries for the same subvol — must return the first.
+        let line1 = format!("{REMOVED_PREFIX}UUID=a\t/mnt/a\tbtrfs\tsubvol=@x\t0\t0");
+        let line2 = format!("{REMOVED_PREFIX}UUID=b\t/mnt/b\tbtrfs\tsubvol=@x\t0\t0");
+        let content = format!("{line1}\n{line2}\n");
+        let f = temp_fstab(&content);
+        let editor = FstabEditor::load(f.path()).unwrap();
+        let result = editor.find_commented_by_subvol_name("@x");
+        assert_eq!(result.unwrap().mount_point, "/mnt/a");
+    }
+
+    // -----------------------------------------------------------------------
+    // FstabEditor::uncomment_entry
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn uncomment_entry_restores_entry_from_comment() {
+        let content = format!(
+            "{REMOVED_PREFIX}UUID=aaa\t/home\tbtrfs\tsubvol=/@home,compress=zstd:3\t0\t0\n"
+        );
+        let f = temp_fstab(&content);
+        let mut editor = FstabEditor::load(f.path()).unwrap();
+        editor.uncomment_entry("/home").unwrap();
+        // The line must now be an active Entry.
+        assert!(matches!(editor.lines[0], FstabLine::Entry(_)));
+        let found = editor.find_by_uuid("aaa");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].mount_point, "/home");
+        assert_eq!(found[0].options, "subvol=/@home,compress=zstd:3");
+    }
+
+    #[test]
+    fn uncomment_entry_nonexistent_returns_entry_not_found() {
+        let content = "# only a regular comment\n";
+        let f = temp_fstab(content);
+        let mut editor = FstabEditor::load(f.path()).unwrap();
+        let err = editor.uncomment_entry("/home").unwrap_err();
+        assert!(matches!(err, FstabError::EntryNotFound(_)));
+    }
+
+    #[test]
+    fn uncomment_entry_after_comment_out_round_trips() {
+        // comment_out followed by uncomment_entry must produce an equivalent active entry.
+        let content = "UUID=bbb\t/data\tbtrfs\tsubvol=/@data\t0\t0\n";
+        let f = temp_fstab(content);
+        let mut editor = FstabEditor::load(f.path()).unwrap();
+        editor.comment_out("/data").unwrap();
+        // Now the entry is commented out.
+        assert!(editor.find_by_uuid("bbb").is_empty());
+        // Restore it.
+        editor.uncomment_entry("/data").unwrap();
+        let found = editor.find_by_uuid("bbb");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].mount_point, "/data");
+        assert_eq!(found[0].fs_type, "btrfs");
+    }
+
+    #[test]
+    fn uncomment_entry_does_not_match_non_removed_comment() {
+        // A comment that doesn't start with REMOVED_PREFIX must be ignored.
+        let content = "# UUID=aaa\t/home\tbtrfs\tsubvol=/@home\t0\t0\n";
+        let f = temp_fstab(content);
+        let mut editor = FstabEditor::load(f.path()).unwrap();
+        let err = editor.uncomment_entry("/home").unwrap_err();
+        assert!(matches!(err, FstabError::EntryNotFound(_)));
     }
 }

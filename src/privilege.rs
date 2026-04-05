@@ -84,7 +84,8 @@ pub enum InternalOp {
         quota: Option<u64>,
         compress: bool,
     },
-    RemoveSubvolume {
+    #[serde(rename = "RemoveSubvolume")]
+    UnmountSubvolume {
         mount_point: PathBuf,
         subvol_name: String,
     },
@@ -99,6 +100,32 @@ pub enum InternalOp {
     },
     StartScrub {
         mount_point: PathBuf,
+    },
+    /// Permanently delete a btrfs subvolume by ID.
+    ///
+    /// `any_mount_point` must be a path already mounted on the same filesystem
+    /// as the target subvolume. The `--subvolid` flag makes a toplevel mount
+    /// unnecessary.
+    PurgeSubvolume {
+        subvol_id: u64,
+        any_mount_point: PathBuf,
+        subvol_name: String,
+    },
+    /// Mount an unmounted btrfs subvolume at `mount_point`.
+    ///
+    /// If a soft-removed fstab entry exists for `subvol_name` it is restored
+    /// (uncommented); otherwise a fresh entry is added. The fstab entry is
+    /// written before `mount` is called so that `mount <mount_point>` can read
+    /// device/options from it.
+    MountSubvolume {
+        /// Block device path for the btrfs filesystem (e.g. `/dev/sda2`).
+        device_path: PathBuf,
+        /// Subvolume name as it appears in `btrfs subvolume list` (e.g. `@home`).
+        subvol_name: String,
+        /// Absolute path where the subvolume should be mounted.
+        mount_point: PathBuf,
+        /// When `true`, mount options include `compress=zstd:3`.
+        compress: bool,
     },
 }
 
@@ -128,7 +155,7 @@ impl InternalOp {
                 validate_subvol_name(name)?;
                 validate_mount_path(mount_point)?;
             }
-            InternalOp::RemoveSubvolume {
+            InternalOp::UnmountSubvolume {
                 mount_point,
                 subvol_name,
             } => {
@@ -152,6 +179,27 @@ impl InternalOp {
                 validate_subvol_name(snapshot_name)?;
             }
             InternalOp::StartScrub { mount_point } => {
+                validate_mount_path(mount_point)?;
+            }
+            InternalOp::PurgeSubvolume {
+                subvol_id,
+                any_mount_point,
+                subvol_name,
+            } => {
+                if *subvol_id == 0 {
+                    return Err("subvol_id must be non-zero".to_owned());
+                }
+                validate_mount_path(any_mount_point)?;
+                validate_subvol_name(subvol_name)?;
+            }
+            InternalOp::MountSubvolume {
+                device_path,
+                subvol_name,
+                mount_point,
+                ..
+            } => {
+                validate_mount_path(device_path)?;
+                validate_subvol_name(subvol_name)?;
                 validate_mount_path(mount_point)?;
             }
         }
@@ -254,10 +302,7 @@ fn execute_rollback(actions: Vec<RollbackAction>) {
                 subvol_name,
             } => {
                 // Re-mount toplevel to access the subvolume, delete it, then unmount.
-                let tmp = PathBuf::from(format!(
-                    "/tmp/btrfs-mgr-rollback-{}",
-                    std::process::id()
-                ));
+                let tmp = PathBuf::from(format!("/tmp/btrfs-mgr-rollback-{}", std::process::id()));
                 let _ = std::fs::create_dir(&tmp);
                 if run_cmd(
                     "mount",
@@ -292,21 +337,19 @@ fn execute_rollback(actions: Vec<RollbackAction>) {
             RollbackAction::UndoFstabEntry {
                 fstab_path,
                 mount_point,
-            } => {
-                match FstabEditor::load(&fstab_path) {
-                    Ok(mut editor) => {
-                        if let Err(e) = editor.comment_out(&mount_point) {
-                            eprintln!("rollback: fstab comment_out {mount_point}: {e}");
-                        }
-                        if let Err(e) = editor.save() {
-                            eprintln!("rollback: fstab save: {e}");
-                        }
+            } => match FstabEditor::load(&fstab_path) {
+                Ok(mut editor) => {
+                    if let Err(e) = editor.comment_out(&mount_point) {
+                        eprintln!("rollback: fstab comment_out {mount_point}: {e}");
                     }
-                    Err(e) => {
-                        eprintln!("rollback: fstab load {}: {e}", fstab_path.display());
+                    if let Err(e) = editor.save() {
+                        eprintln!("rollback: fstab save: {e}");
                     }
                 }
-            }
+                Err(e) => {
+                    eprintln!("rollback: fstab load {}: {e}", fstab_path.display());
+                }
+            },
         }
     }
 }
@@ -512,10 +555,10 @@ impl PrivilegeGate {
                 fstab_path,
             ),
 
-            InternalOp::RemoveSubvolume {
+            InternalOp::UnmountSubvolume {
                 mount_point,
                 subvol_name,
-            } => execute_remove_subvolume(&mount_point, &subvol_name, fstab_path),
+            } => execute_unmount_subvolume(&mount_point, &subvol_name, fstab_path),
 
             InternalOp::CreateSnapshot {
                 source_mount,
@@ -529,6 +572,25 @@ impl PrivilegeGate {
             } => execute_delete_snapshot(&fs_mount, &snapshot_name),
 
             InternalOp::StartScrub { mount_point } => execute_start_scrub(&mount_point),
+
+            InternalOp::PurgeSubvolume {
+                subvol_id,
+                any_mount_point,
+                subvol_name,
+            } => execute_purge_subvolume(subvol_id, &any_mount_point, &subvol_name),
+
+            InternalOp::MountSubvolume {
+                device_path,
+                subvol_name,
+                mount_point,
+                compress,
+            } => execute_mount_subvolume(
+                &device_path,
+                &subvol_name,
+                &mount_point,
+                compress,
+                fstab_path,
+            ),
         }
     }
 }
@@ -676,7 +738,9 @@ fn execute_create_subvolume(
     // Remove the Unmount, RemoveDir, and DeleteSubvolume actions since the toplevel
     // is now unmounted. Replace DeleteSubvolume with DeleteSubvolRemount so rollback
     // can re-mount the toplevel to access the subvolume if a later step fails.
-    let had_delete_subvol = rollback.iter().any(|a| matches!(a, RollbackAction::DeleteSubvolume(_)));
+    let had_delete_subvol = rollback
+        .iter()
+        .any(|a| matches!(a, RollbackAction::DeleteSubvolume(_)));
     rollback.retain(|a| {
         !matches!(
             a,
@@ -792,7 +856,11 @@ fn execute_create_subvolume(
     ))
 }
 
-fn execute_remove_subvolume(mount_point: &Path, _subvol_name: &str, fstab_path: &Path) -> OpResult {
+fn execute_unmount_subvolume(
+    mount_point: &Path,
+    _subvol_name: &str,
+    fstab_path: &Path,
+) -> OpResult {
     // Step 1: Unmount the subvolume.
     if let Err(e) = run_cmd("umount", &[mount_point.as_os_str()]) {
         return OpResult::err(format!("failed to unmount {}: {e}", mount_point.display()));
@@ -860,6 +928,203 @@ fn execute_delete_snapshot(fs_mount: &Path, snapshot_name: &str) -> OpResult {
         Ok(_) => OpResult::ok(format!("snapshot '{snapshot_name}' deleted")),
         Err(e) => OpResult::err(format!("btrfs subvolume delete failed: {e}")),
     }
+}
+
+/// Permanently delete a btrfs subvolume by subvolume ID.
+///
+/// Uses `btrfs subvolume delete --subvolid <id> <any_mount_point>` so that a
+/// toplevel (subvolid=5) mount is not required — any mounted path on the same
+/// filesystem is sufficient.
+fn execute_purge_subvolume(subvol_id: u64, any_mount_point: &Path, subvol_name: &str) -> OpResult {
+    let id_str = subvol_id.to_string();
+    match run_cmd(
+        "btrfs",
+        &[
+            std::ffi::OsStr::new("subvolume"),
+            std::ffi::OsStr::new("delete"),
+            std::ffi::OsStr::new("--subvolid"),
+            std::ffi::OsStr::new(&id_str),
+            any_mount_point.as_os_str(),
+        ],
+    ) {
+        Ok(_) => OpResult::ok(format!(
+            "subvolume '{subvol_name}' (id={subvol_id}) permanently deleted"
+        )),
+        Err(e) => OpResult::err(format!("btrfs subvolume delete failed: {e}")),
+    }
+}
+
+/// Mount an unmounted btrfs subvolume at `mount_point`.
+///
+/// Steps:
+/// 1. Load fstab and look for a soft-removed entry via `find_commented_by_subvol_name`.
+/// 2. If found and mount point matches: call `uncomment_entry` to restore it.
+///    If found but mount point differs: treat as "not found" and add a fresh entry.
+/// 3. If not found: add a fresh `FstabEntry` with `UUID=<uuid>` device, `subvol=/<name>`
+///    plus optional `compress=zstd:3` options.
+/// 4. Backup + save fstab.
+/// 5. `mkdir -p <mount_point>` if it doesn't exist (track for rollback).
+/// 6. `mount <mount_point>` (fstab supplies device and options).
+/// 7. `chown $SUDO_USER:$SUDO_USER <mount_point>` if `SUDO_USER` is set (non-fatal).
+/// 8. On any failure after fstab was modified: rollback (re-comment or remove entry, rmdir).
+fn execute_mount_subvolume(
+    device_path: &Path,
+    subvol_name: &str,
+    mount_point: &Path,
+    compress: bool,
+    fstab_path: &Path,
+) -> OpResult {
+    // Resolve device UUID from the device path using blkid.
+    // We need UUID=<uuid> in the fstab entry so the entry is portable across device renames.
+    let fs_uuid = match get_fs_uuid_for_device(device_path) {
+        Ok(u) => u,
+        Err(e) => return OpResult::err(format!("failed to determine filesystem UUID: {e}")),
+    };
+
+    // Track whether we created the mount point directory (for rollback).
+    let mut created_mount_dir = false;
+
+    // -----------------------------------------------------------------------
+    // Step 1-4: fstab entry — restore existing commented entry or add fresh.
+    // -----------------------------------------------------------------------
+    let mut editor = match FstabEditor::load(fstab_path) {
+        Ok(e) => e,
+        Err(e) => return OpResult::err(format!("failed to load fstab: {e}")),
+    };
+
+    let mount_point_str = mount_point.to_string_lossy();
+
+    // Check for a soft-removed entry matching this subvolume name.
+    let existing_commented = editor.find_commented_by_subvol_name(subvol_name);
+    let restore_existing = existing_commented
+        .as_ref()
+        .is_some_and(|e| e.mount_point == mount_point_str.as_ref());
+
+    if restore_existing {
+        // Uncomment the existing entry (mount point matches).
+        if let Err(e) = editor.uncomment_entry(&mount_point_str) {
+            return OpResult::err(format!("failed to restore fstab entry: {e}"));
+        }
+    } else {
+        // Build a fresh fstab entry.
+        // Options: subvol=/<name> and optionally compress=zstd:3.
+        let options = if compress {
+            format!("subvol=/{subvol_name},compress=zstd:3")
+        } else {
+            format!("subvol=/{subvol_name}")
+        };
+        let entry = crate::fstab::FstabEntry {
+            device: format!("UUID={fs_uuid}"),
+            mount_point: mount_point_str.into_owned(),
+            fs_type: "btrfs".to_owned(),
+            options,
+            dump: 0,
+            pass: 0,
+        };
+        if let Err(e) = editor.add_entry(entry) {
+            return OpResult::err(format!("failed to add fstab entry: {e}"));
+        }
+    }
+
+    if let Err(e) = editor.backup() {
+        return OpResult::err(format!("failed to backup fstab: {e}"));
+    }
+    if let Err(e) = editor.save() {
+        return OpResult::err(format!("failed to save fstab: {e}"));
+    }
+    // From here on, fstab has been modified. All failure paths must rollback.
+
+    // -----------------------------------------------------------------------
+    // Step 5: Create mount point directory if it doesn't exist.
+    // -----------------------------------------------------------------------
+    if !mount_point.exists() {
+        if let Err(e) = std::fs::create_dir_all(mount_point) {
+            rollback_fstab_mount_entry(fstab_path, &mount_point.to_string_lossy());
+            return OpResult::err(format!(
+                "failed to create mount point {}: {e}",
+                mount_point.display()
+            ));
+        }
+        created_mount_dir = true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 6: Mount via fstab entry.
+    // -----------------------------------------------------------------------
+    if let Err(e) = run_cmd("mount", &[mount_point.as_os_str()]) {
+        // Rollback: re-comment fstab entry, remove dir if we created it.
+        rollback_fstab_mount_entry(fstab_path, &mount_point.to_string_lossy());
+        if created_mount_dir {
+            let _ = std::fs::remove_dir(mount_point);
+        }
+        return OpResult::err(format!("failed to mount {}: {e}", mount_point.display()));
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 7: chown mount point to the invoking user (non-fatal).
+    // -----------------------------------------------------------------------
+    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+        if !sudo_user.is_empty() {
+            let chown_target = format!("{sudo_user}:{sudo_user}");
+            if let Err(e) = run_cmd(
+                "chown",
+                &[std::ffi::OsStr::new(&chown_target), mount_point.as_os_str()],
+            ) {
+                // Non-fatal: mount succeeded; ownership change failed.
+                eprintln!(
+                    "warning: chown {chown_target} {} failed: {e}",
+                    mount_point.display()
+                );
+            }
+        }
+    }
+
+    OpResult::ok(format!(
+        "subvolume '{}' mounted at {}",
+        subvol_name,
+        mount_point.display()
+    ))
+}
+
+/// Roll back a fstab modification by re-commenting the entry for `mount_point`.
+///
+/// Best-effort — logs to stderr on failure but does not propagate.
+fn rollback_fstab_mount_entry(fstab_path: &Path, mount_point: &str) {
+    match FstabEditor::load(fstab_path) {
+        Ok(mut editor) => {
+            if let Err(e) = editor.comment_out(mount_point) {
+                eprintln!("rollback: fstab comment_out {mount_point}: {e}");
+            }
+            if let Err(e) = editor.save() {
+                eprintln!("rollback: fstab save: {e}");
+            }
+        }
+        Err(e) => {
+            eprintln!("rollback: fstab load {}: {e}", fstab_path.display());
+        }
+    }
+}
+
+/// Determine the filesystem UUID for a block device using `blkid`.
+fn get_fs_uuid_for_device(device_path: &Path) -> Result<String, String> {
+    let out = run_cmd(
+        "blkid",
+        &[
+            std::ffi::OsStr::new("-s"),
+            std::ffi::OsStr::new("UUID"),
+            std::ffi::OsStr::new("-o"),
+            std::ffi::OsStr::new("value"),
+            device_path.as_os_str(),
+        ],
+    )?;
+    let uuid = out.trim().to_owned();
+    if uuid.is_empty() {
+        return Err(format!(
+            "blkid returned empty UUID for {}",
+            device_path.display()
+        ));
+    }
+    Ok(uuid)
 }
 
 fn execute_start_scrub(mount_point: &Path) -> OpResult {
@@ -1030,14 +1295,19 @@ mod tests {
     }
 
     #[test]
-    fn internal_op_remove_subvolume_round_trips() {
-        let op = InternalOp::RemoveSubvolume {
+    fn internal_op_unmount_subvolume_round_trips() {
+        let op = InternalOp::UnmountSubvolume {
             mount_point: PathBuf::from("/home/user/old"),
             subvol_name: "@old".to_owned(),
         };
         let json = serde_json::to_string(&op).unwrap();
+        // Wire format uses "RemoveSubvolume" for backwards-compat with older sudo children.
+        assert!(
+            json.contains("\"RemoveSubvolume\""),
+            "expected RemoveSubvolume in wire JSON, got: {json}"
+        );
         let decoded: InternalOp = serde_json::from_str(&json).unwrap();
-        assert!(matches!(decoded, InternalOp::RemoveSubvolume { .. }));
+        assert!(matches!(decoded, InternalOp::UnmountSubvolume { .. }));
     }
 
     #[test]
@@ -1153,8 +1423,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_remove_subvolume_valid() {
-        let op = InternalOp::RemoveSubvolume {
+    fn validate_unmount_subvolume_valid() {
+        let op = InternalOp::UnmountSubvolume {
             mount_point: PathBuf::from("/home/user/old"),
             subvol_name: "@old".to_owned(),
         };
@@ -1284,8 +1554,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_remove_subvolume_empty_name_fails() {
-        let op = InternalOp::RemoveSubvolume {
+    fn validate_unmount_subvolume_empty_name_fails() {
+        let op = InternalOp::UnmountSubvolume {
             mount_point: PathBuf::from("/mnt/old"),
             subvol_name: String::new(),
         };

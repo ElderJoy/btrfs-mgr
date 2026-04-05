@@ -59,6 +59,32 @@ pub struct MountInfo {
 }
 
 // ---------------------------------------------------------------------------
+// btrfs subvolume list -u  (text output)
+// ---------------------------------------------------------------------------
+
+/// Parsed entry from `btrfs subvolume list -u <mount_point>` text output.
+///
+/// Example line:
+/// ```text
+/// ID 256 gen 51184 top level 5 uuid 48dab75c-07b7-5343-af71-c0c2ed57486a path @
+/// ```
+///
+/// The `path` field is relative to the filesystem root (no leading `/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubvolListEntry {
+    /// Numeric subvolume ID (the `subvolid=` value used in mount options).
+    pub id: u64,
+    /// Generation number at time of listing.
+    pub generation: u64,
+    /// ID of the parent subvolume (the "top level" field in the output).
+    pub top_level_id: u64,
+    /// UUID of this subvolume (36-char hyphenated hex string).
+    pub uuid: String,
+    /// Path relative to the filesystem root, e.g. `@home` or `nested/sub`.
+    pub path: String,
+}
+
+// ---------------------------------------------------------------------------
 // btrfs filesystem df --raw  (text output)
 // ---------------------------------------------------------------------------
 

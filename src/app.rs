@@ -40,6 +40,13 @@ pub struct AppState {
     pub device_stats: HashMap<String, DeviceStats>,
     pub confirm_action: Option<ConfirmAction>,
 
+    // Purge screen — typed name confirmation
+    pub purge_input: String,
+
+    // Mount screen — mount point text input and compression toggle
+    pub mount_input: String,
+    pub mount_compress: bool,
+
     // Config
     pub config: AppConfig,
 }
@@ -56,6 +63,9 @@ impl AppState {
             error_message: None,
             status_message: None,
             quota_input: String::new(),
+            purge_input: String::new(),
+            mount_input: String::new(),
+            mount_compress: false,
             create_wizard: CreateWizardState::default(),
             snapshot_list: Vec::new(),
             comp_stats: HashMap::new(),
@@ -112,7 +122,7 @@ pub enum CreateWizardStep {
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // Phase 4: DeleteSnapshot variant and some fields (fs_uuid, current_usage, exclusive_bytes)
 pub enum ConfirmAction {
-    RemoveSubvolume {
+    UnmountSubvolume {
         fs_uuid: String,
         subvol_name: String,
         mount_point: PathBuf,
@@ -122,6 +132,16 @@ pub enum ConfirmAction {
         fs_uuid: String,
         snapshot_name: String,
         exclusive_bytes: u64,
+    },
+    /// Purge a subvolume — permanently deletes all its data. Requires the user
+    /// to type the exact subvolume name as confirmation.
+    PurgeSubvolume {
+        subvol_id: u64,
+        subvol_name: String,
+        any_mount_point: PathBuf,
+        usage_bytes: u64,
+        /// The filesystem device path (shown in the UI for context).
+        fs_device: String,
     },
     SetQuotaBelowUsage {
         fs_uuid: String,
@@ -177,7 +197,9 @@ pub enum Message {
     // -- Privileged operation results --
     QuotaChanged(Result<(), String>),
     SubvolCreated(Result<(), String>),
-    SubvolRemoved(Result<(), String>),
+    SubvolUnmounted(Result<(), String>),
+    SubvolPurged(Result<(), String>),
+    SubvolMounted(Result<(), String>),
     SnapshotCreated(Result<String, String>),
     SnapshotDeleted(Result<(), String>),
     ScrubStarted(Result<(), String>),
@@ -192,6 +214,24 @@ pub enum Message {
     QuotaInputChanged(String),
     /// Attempt to submit the quota change from the current input.
     QuotaSubmit,
+
+    // -- Purge-subvolume screen --
+    /// Update the purge name-confirmation text input.
+    PurgeInputChanged(String),
+    /// Submit the purge request (only dispatched when input matches the subvol name).
+    PurgeSubmit,
+
+    // -- Mount-subvolume screen --
+    /// Update the mount point text input.
+    MountInputChanged(String),
+    /// Toggle compression on/off for the pending mount operation.
+    MountToggleCompress,
+    /// Submit the mount request (validated: path must be absolute).
+    MountSubmit,
+
+    // -- Generic error display --
+    /// Display an error message without navigating away.
+    SetError(String),
 
     // -- Create-subvolume wizard --
     /// Advance to the next wizard step (validated).
@@ -245,10 +285,23 @@ pub enum Command {
         quota: Option<u64>,
         compress: bool,
     },
-    /// Remove subvolume (privileged).
-    RemoveSubvolume {
+    /// Unmount subvolume (privileged): unmounts and comments out fstab entry. Data stays on disk.
+    UnmountSubvolume {
         mount_point: PathBuf,
         subvol_name: String,
+    },
+    /// Permanently delete an unmounted subvolume by ID. IRREVERSIBLE.
+    PurgeSubvolume {
+        subvol_id: u64,
+        any_mount_point: PathBuf,
+        subvol_name: String,
+    },
+    /// Mount an unmounted subvolume at the given path (privileged).
+    MountSubvolume {
+        device_path: PathBuf,
+        subvol_name: String,
+        mount_point: PathBuf,
+        compress: bool,
     },
     /// Create snapshot (privileged).
     CreateSnapshot {
@@ -394,12 +447,57 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                 screen,
                 crate::screens::Screen::ChangeQuota
                     | crate::screens::Screen::CreateSubvolume
-                    | crate::screens::Screen::RemoveSubvolume
+                    | crate::screens::Screen::UnmountSubvolume
+                    | crate::screens::Screen::PurgeSubvolume
+                    | crate::screens::Screen::MountSubvolume
             ) && !crate::privilege::PrivilegeGate::is_root()
             {
                 state.error_message =
                     Some("This operation requires root. Run: sudo btrfs-mgr".to_owned());
                 return Command::None;
+            }
+
+            // Per-screen guards run BEFORE changing active_screen so that
+            // a rejected guard keeps the user on the current screen.
+            match screen {
+                crate::screens::Screen::UnmountSubvolume => {
+                    if let Some(fs) = state.selected_fs() {
+                        let mounted_count =
+                            fs.subvolumes.iter().filter(|sv| sv.is_mounted).count();
+                        if mounted_count <= 1 {
+                            state.error_message = Some(
+                                "Cannot unmount: this is the last mounted subvolume on the filesystem.".to_owned(),
+                            );
+                            return Command::None;
+                        }
+                    }
+                }
+                crate::screens::Screen::PurgeSubvolume => {
+                    let sv_is_mounted = state
+                        .selected_fs()
+                        .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                        .map(|sv| sv.is_mounted)
+                        .unwrap_or(true);
+                    if sv_is_mounted {
+                        state.error_message = Some(
+                            "Cannot purge a mounted subvolume. Unmount it first.".to_owned(),
+                        );
+                        return Command::None;
+                    }
+                }
+                crate::screens::Screen::MountSubvolume => {
+                    let sv_is_mounted = state
+                        .selected_fs()
+                        .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                        .map(|sv| sv.is_mounted)
+                        .unwrap_or(false);
+                    if sv_is_mounted {
+                        state.error_message =
+                            Some("This subvolume is already mounted.".to_owned());
+                        return Command::None;
+                    }
+                }
+                _ => {}
             }
 
             state.previous_screen = Some(state.active_screen);
@@ -421,11 +519,12 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                     state.create_wizard = CreateWizardState::default();
                     state.error_message = None;
                 }
-                crate::screens::Screen::RemoveSubvolume => {
+                crate::screens::Screen::UnmountSubvolume => {
                     // Pre-load the ConfirmAction with the selected subvolume details.
+                    // (Last-mounted guard already ran above.)
                     let action = state.selected_fs().and_then(|fs| {
                         fs.subvolumes.get(state.selected_sv_idx).map(|sv| {
-                            ConfirmAction::RemoveSubvolume {
+                            ConfirmAction::UnmountSubvolume {
                                 fs_uuid: fs.uuid.clone(),
                                 subvol_name: sv.name.clone(),
                                 mount_point: sv
@@ -437,6 +536,54 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                         })
                     });
                     state.confirm_action = action;
+                    state.error_message = None;
+                }
+                crate::screens::Screen::PurgeSubvolume => {
+                    // Pre-populate purge confirmation state.
+                    // (Mounted guard already ran above.)
+                    state.purge_input = String::new();
+                    let action = state.selected_fs().and_then(|fs| {
+                        fs.subvolumes.get(state.selected_sv_idx).map(|sv| {
+                            ConfirmAction::PurgeSubvolume {
+                                subvol_id: sv.id,
+                                subvol_name: sv.name.clone(),
+                                any_mount_point: fs.any_mount_point.clone(),
+                                usage_bytes: sv.quota.referenced,
+                                fs_device: fs.device_path.clone(),
+                            }
+                        })
+                    });
+                    state.confirm_action = action;
+                    state.error_message = None;
+                }
+                crate::screens::Screen::MountSubvolume => {
+                    // (Mounted guard already ran above.)
+
+                    // Clear input and set compression default from subvol's compress field.
+                    state.mount_input = String::new();
+                    state.mount_compress = state
+                        .selected_fs()
+                        .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                        .and_then(|sv| sv.compress.as_deref())
+                        .is_some_and(|c| c != "off");
+
+                    // Pre-fill mount point from commented fstab entry if available.
+                    // Fstab is world-readable; this runs synchronously in update() — no privilege needed.
+                    let fstab_path = state.config.fstab_path.clone();
+                    let subvol_name = state
+                        .selected_fs()
+                        .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                        .map(|sv| sv.name.clone());
+
+                    if let Some(name) = subvol_name {
+                        if let Ok(editor) = crate::fstab::FstabEditor::load(&fstab_path) {
+                            if let Some(entry) = editor.find_commented_by_subvol_name(&name) {
+                                state.mount_input = entry.mount_point;
+                            }
+                        }
+                        // If load fails or no entry found, mount_input stays empty (typed manually).
+                    }
+
                     state.error_message = None;
                 }
                 _ => {}
@@ -516,44 +663,62 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
         }
 
         // Privileged operation results — Phase 2+ messages. Store status for now.
-        Message::QuotaChanged(result) => {
-            match result {
-                Ok(()) => {
-                    state.status_message = Some("Quota updated successfully.".to_owned());
-                    Command::LoadData
-                }
-                Err(err) => {
-                    state.error_message = Some(format!("Quota change failed: {err}"));
-                    Command::None
-                }
+        Message::QuotaChanged(result) => match result {
+            Ok(()) => {
+                state.status_message = Some("Quota updated successfully.".to_owned());
+                Command::LoadData
             }
-        }
+            Err(err) => {
+                state.error_message = Some(format!("Quota change failed: {err}"));
+                Command::None
+            }
+        },
 
-        Message::SubvolCreated(result) => {
-            match result {
-                Ok(()) => {
-                    state.status_message = Some("Subvolume created successfully.".to_owned());
-                    Command::LoadData
-                }
-                Err(err) => {
-                    state.error_message = Some(format!("Create subvolume failed: {err}"));
-                    Command::None
-                }
+        Message::SubvolCreated(result) => match result {
+            Ok(()) => {
+                state.status_message = Some("Subvolume created successfully.".to_owned());
+                Command::LoadData
             }
-        }
+            Err(err) => {
+                state.error_message = Some(format!("Create subvolume failed: {err}"));
+                Command::None
+            }
+        },
 
-        Message::SubvolRemoved(result) => {
-            match result {
-                Ok(()) => {
-                    state.status_message = Some("Subvolume removed.".to_owned());
-                    Command::LoadData
-                }
-                Err(err) => {
-                    state.error_message = Some(format!("Remove subvolume failed: {err}"));
-                    Command::None
-                }
+        Message::SubvolUnmounted(result) => match result {
+            Ok(()) => {
+                state.status_message = Some("Subvolume unmounted.".to_owned());
+                Command::LoadData
             }
-        }
+            Err(err) => {
+                state.error_message = Some(format!("Unmount subvolume failed: {err}"));
+                Command::None
+            }
+        },
+
+        Message::SubvolPurged(result) => match result {
+            Ok(()) => {
+                state.status_message = Some("Subvolume purged.".to_owned());
+                state.active_screen = crate::screens::Screen::Dashboard;
+                Command::LoadData
+            }
+            Err(err) => {
+                state.error_message = Some(format!("Purge subvolume failed: {err}"));
+                Command::None
+            }
+        },
+
+        Message::SubvolMounted(result) => match result {
+            Ok(()) => {
+                state.status_message = Some("Subvolume mounted successfully.".to_owned());
+                state.active_screen = crate::screens::Screen::Dashboard;
+                Command::LoadData
+            }
+            Err(err) => {
+                state.error_message = Some(format!("Mount subvolume failed: {err}"));
+                Command::None
+            }
+        },
 
         Message::SnapshotCreated(result) => {
             match result {
@@ -598,14 +763,14 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                 return Command::None;
             }
             match action {
-                Some(ConfirmAction::RemoveSubvolume {
+                Some(ConfirmAction::UnmountSubvolume {
                     mount_point,
                     subvol_name,
                     ..
                 }) => {
-                    state.status_message = Some("Removing subvolume…".to_owned());
+                    state.status_message = Some("Unmounting subvolume…".to_owned());
                     state.active_screen = crate::screens::Screen::Dashboard;
-                    Command::RemoveSubvolume {
+                    Command::UnmountSubvolume {
                         mount_point,
                         subvol_name,
                     }
@@ -617,11 +782,7 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                     ..
                 }) => {
                     // Look up the filesystem mount point from the uuid.
-                    let mount_point = match state
-                        .filesystems
-                        .iter()
-                        .find(|fs| fs.uuid == fs_uuid)
-                    {
+                    let mount_point = match state.filesystems.iter().find(|fs| fs.uuid == fs_uuid) {
                         Some(fs) => fs.any_mount_point.clone(),
                         None => {
                             state.error_message =
@@ -645,11 +806,7 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                 }) => {
                     // Phase 4 will complete this path; snapshot FS mount is
                     // looked up from `state.filesystems` at confirm time.
-                    let fs_mount = match state
-                        .filesystems
-                        .iter()
-                        .find(|fs| fs.uuid == fs_uuid)
-                    {
+                    let fs_mount = match state.filesystems.iter().find(|fs| fs.uuid == fs_uuid) {
                         Some(fs) => PathBuf::from(&fs.device_path),
                         None => {
                             state.error_message =
@@ -665,7 +822,109 @@ pub fn update(state: &mut AppState, msg: Message) -> Command {
                         snapshot_name,
                     }
                 }
+                // PurgeSubvolume does not use the Y/N Confirm flow — it uses
+                // the type-name flow via PurgeSubmit. If somehow Confirm fires
+                // for a PurgeSubvolume action, treat it as a no-op.
+                Some(ConfirmAction::PurgeSubvolume { .. }) => Command::None,
                 None => Command::None,
+            }
+        }
+
+        Message::SetError(msg) => {
+            state.error_message = Some(msg);
+            Command::None
+        }
+
+        // ----------------------------------------------------------------
+        // Purge-subvolume screen messages
+        // ----------------------------------------------------------------
+        Message::PurgeInputChanged(input) => {
+            state.purge_input = input;
+            Command::None
+        }
+
+        Message::PurgeSubmit => {
+            // Validate: typed name must match the pending confirm action's subvol_name.
+            let Some(ConfirmAction::PurgeSubvolume {
+                subvol_id,
+                subvol_name,
+                any_mount_point,
+                usage_bytes,
+                fs_device,
+            }) = state.confirm_action.take()
+            else {
+                state.error_message = Some("No purge action pending.".to_owned());
+                return Command::None;
+            };
+            if state.purge_input != subvol_name {
+                // Put the action back — user typed the wrong name.
+                state.confirm_action = Some(ConfirmAction::PurgeSubvolume {
+                    subvol_id,
+                    subvol_name: subvol_name.clone(),
+                    any_mount_point,
+                    usage_bytes,
+                    fs_device,
+                });
+                state.error_message = Some(format!(
+                    "Name mismatch: type '{subvol_name}' exactly to confirm."
+                ));
+                return Command::None;
+            }
+            state.status_message = Some("Purging subvolume…".to_owned());
+            state.active_screen = crate::screens::Screen::Dashboard;
+            Command::PurgeSubvolume {
+                subvol_id,
+                any_mount_point,
+                subvol_name,
+            }
+        }
+
+        // ----------------------------------------------------------------
+        // Mount-subvolume screen messages
+        // ----------------------------------------------------------------
+        Message::MountInputChanged(input) => {
+            state.mount_input = input;
+            state.error_message = None;
+            Command::None
+        }
+
+        Message::MountToggleCompress => {
+            state.mount_compress = !state.mount_compress;
+            Command::None
+        }
+
+        Message::MountSubmit => {
+            // Validate: mount path must be absolute.
+            if !state.mount_input.starts_with('/') {
+                state.error_message = Some(if state.mount_input.is_empty() {
+                    "Mount point is required. Enter an absolute path.".to_owned()
+                } else {
+                    "Mount point must be an absolute path (start with '/').".to_owned()
+                });
+                return Command::None;
+            }
+
+            let Some(fs) = state.selected_fs() else {
+                state.error_message = Some("No filesystem selected.".to_owned());
+                return Command::None;
+            };
+            let Some(sv) = fs.subvolumes.get(state.selected_sv_idx) else {
+                state.error_message = Some("No subvolume selected.".to_owned());
+                return Command::None;
+            };
+
+            let device_path = PathBuf::from(&fs.device_path);
+            let subvol_name = sv.name.clone();
+            let mount_point = PathBuf::from(&state.mount_input);
+            let compress = state.mount_compress;
+
+            state.status_message = Some("Mounting subvolume…".to_owned());
+            state.active_screen = crate::screens::Screen::Dashboard;
+            Command::MountSubvolume {
+                device_path,
+                subvol_name,
+                mount_point,
+                compress,
             }
         }
 
@@ -1269,9 +1528,9 @@ mod tests {
     }
 
     #[test]
-    fn test_update_subvol_removed_ok_triggers_reload() {
+    fn test_update_subvol_unmounted_ok_triggers_reload() {
         let mut state = AppState::new(make_config());
-        let cmd = update(&mut state, Message::SubvolRemoved(Ok(())));
+        let cmd = update(&mut state, Message::SubvolUnmounted(Ok(())));
         assert!(matches!(cmd, Command::LoadData));
     }
 
@@ -1302,7 +1561,14 @@ mod tests {
     // Helpers shared by Phase 3 tests
     // -----------------------------------------------------------------------
 
-    fn make_subvolume(name: &str, qgroup_id: &str, referenced: u64, max_referenced: Option<u64>, compress: Option<&str>, mount_point: Option<PathBuf>) -> crate::model::Subvolume {
+    fn make_subvolume(
+        name: &str,
+        qgroup_id: &str,
+        referenced: u64,
+        max_referenced: Option<u64>,
+        compress: Option<&str>,
+        mount_point: Option<PathBuf>,
+    ) -> crate::model::Subvolume {
         use crate::model::{QuotaInfo, Subvolume};
         Subvolume {
             id: 256,
@@ -1339,7 +1605,10 @@ mod tests {
         let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
         // format_limit_bytes(500 * GiB) should produce "500G".
         assert_eq!(state.quota_input, "500G");
     }
@@ -1351,7 +1620,10 @@ mod tests {
         let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
         assert_eq!(state.quota_input, "2T");
     }
 
@@ -1362,7 +1634,10 @@ mod tests {
         let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
         assert_eq!(state.quota_input, "256M");
     }
 
@@ -1374,7 +1649,10 @@ mod tests {
         let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
         assert_eq!(state.quota_input, "1025");
     }
 
@@ -1385,7 +1663,10 @@ mod tests {
         let sv = make_subvolume("home", "0/256", 0, Some(bytes), None, None);
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
         assert_eq!(state.quota_input, "512K");
     }
 
@@ -1400,8 +1681,14 @@ mod tests {
         let sv = make_subvolume("home", "0/256", 0, Some(limit_bytes), None, None);
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
-        assert!(!state.quota_input.is_empty(), "quota_input should be pre-populated");
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
+        assert!(
+            !state.quota_input.is_empty(),
+            "quota_input should be pre-populated"
+        );
         // The pre-populated string must round-trip back to the same byte count.
         let parsed = crate::screens::change_quota::parse_size(&state.quota_input).unwrap();
         assert_eq!(parsed, limit_bytes);
@@ -1413,7 +1700,10 @@ mod tests {
         let sv = make_subvolume("home", "0/256", 0, None, None, None);
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
         assert!(state.quota_input.is_empty());
     }
 
@@ -1422,7 +1712,10 @@ mod tests {
         let mut state = AppState::new(make_config());
         state.error_message = Some("old error".to_owned());
         state.filesystems = vec![make_filesystem("root", "uuid-x", vec![])];
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::ChangeQuota));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::ChangeQuota),
+        );
         assert!(state.error_message.is_none());
     }
 
@@ -1435,7 +1728,10 @@ mod tests {
         let mut state = AppState::new(make_config());
         state.create_wizard.name = "stale-name".to_owned();
         state.create_wizard.step = CreateWizardStep::Confirm;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::CreateSubvolume));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::CreateSubvolume),
+        );
         assert_eq!(state.create_wizard.step, CreateWizardStep::Name);
         assert!(state.create_wizard.name.is_empty());
     }
@@ -1444,18 +1740,22 @@ mod tests {
     fn test_update_change_screen_create_subvol_clears_error() {
         let mut state = AppState::new(make_config());
         state.error_message = Some("stale".to_owned());
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::CreateSubvolume));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::CreateSubvolume),
+        );
         assert!(state.error_message.is_none());
     }
 
     // -----------------------------------------------------------------------
-    // update() — ChangeScreen(RemoveSubvolume)
+    // update() — ChangeScreen(UnmountSubvolume)
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_update_change_screen_remove_subvol_sets_confirm_action_with_subvol_details() {
+    fn test_update_change_screen_unmount_subvol_sets_confirm_action_with_subvol_details() {
         let mut state = AppState::new(make_config());
-        let sv = make_subvolume(
+        // Need at least 2 mounted subvolumes to pass the last-mounted guard.
+        let mut sv1 = make_subvolume(
             "@home",
             "0/256",
             512 * 1024 * 1024,
@@ -1463,41 +1763,86 @@ mod tests {
             None,
             Some(PathBuf::from("/home")),
         );
-        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        sv1.is_mounted = true;
+        let mut sv2 = make_subvolume("@root", "0/257", 0, None, None, Some(PathBuf::from("/")));
+        sv2.is_mounted = true;
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv1, sv2])];
         state.selected_fs_idx = 0;
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::RemoveSubvolume));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::UnmountSubvolume),
+        );
         match &state.confirm_action {
-            Some(ConfirmAction::RemoveSubvolume { subvol_name, mount_point, usage_bytes, .. }) => {
+            Some(ConfirmAction::UnmountSubvolume {
+                subvol_name,
+                mount_point,
+                usage_bytes,
+                ..
+            }) => {
                 assert_eq!(subvol_name, "@home");
                 assert_eq!(mount_point, &PathBuf::from("/home"));
                 assert_eq!(*usage_bytes, 512 * 1024 * 1024);
             }
-            other => panic!("expected RemoveSubvolume confirm_action, got {other:?}"),
+            other => panic!("expected UnmountSubvolume confirm_action, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_update_change_screen_remove_subvol_uses_sv_path_when_not_mounted() {
+    fn test_update_change_screen_unmount_subvol_uses_sv_path_when_no_mount_point() {
         let mut state = AppState::new(make_config());
-        // No mount_point set on the subvolume; should fall back to sv.path.
-        let sv = make_subvolume("@data", "0/257", 0, None, None, None);
-        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        // No mount_point set on the selected subvolume; should fall back to sv.path.
+        // Still need 2 mounted subvolumes to pass the guard.
+        let mut sv1 = make_subvolume("@data", "0/257", 0, None, None, None);
+        sv1.is_mounted = true;
+        let mut sv2 = make_subvolume("@root", "0/258", 0, None, None, Some(PathBuf::from("/")));
+        sv2.is_mounted = true;
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv1, sv2])];
         state.selected_sv_idx = 0;
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::RemoveSubvolume));
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::UnmountSubvolume),
+        );
         match &state.confirm_action {
-            Some(ConfirmAction::RemoveSubvolume { mount_point, .. }) => {
+            Some(ConfirmAction::UnmountSubvolume { mount_point, .. }) => {
                 assert_eq!(mount_point, &PathBuf::from("@data"));
             }
-            other => panic!("expected RemoveSubvolume, got {other:?}"),
+            other => panic!("expected UnmountSubvolume, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_update_change_screen_remove_subvol_no_filesystems_sets_none() {
+    fn test_update_change_screen_unmount_subvol_no_filesystems_sets_none() {
         let mut state = AppState::new(make_config());
-        // state.filesystems is empty.
-        update(&mut state, Message::ChangeScreen(crate::screens::Screen::RemoveSubvolume));
+        // state.filesystems is empty — guard passes vacuously (mounted_count = 0 ≤ 1),
+        // so error is set; confirm_action stays None.
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::UnmountSubvolume),
+        );
+        assert!(state.confirm_action.is_none());
+    }
+
+    #[test]
+    fn test_update_change_screen_unmount_subvol_last_mounted_sets_error() {
+        let mut state = AppState::new(make_config());
+        // Only one mounted subvolume — the guard should block navigation.
+        let mut sv = make_subvolume(
+            "@home",
+            "0/256",
+            0,
+            None,
+            None,
+            Some(PathBuf::from("/home")),
+        );
+        sv.is_mounted = true;
+        state.filesystems = vec![make_filesystem("root", "uuid-x", vec![sv])];
+        state.selected_sv_idx = 0;
+        update(
+            &mut state,
+            Message::ChangeScreen(crate::screens::Screen::UnmountSubvolume),
+        );
+        assert!(state.error_message.is_some());
         assert!(state.confirm_action.is_none());
     }
 
@@ -1553,7 +1898,9 @@ mod tests {
         state.quota_input = "500G".to_owned();
         let cmd = update(&mut state, Message::QuotaSubmit);
         match cmd {
-            Command::ChangeQuota { qgroup_id, limit, .. } => {
+            Command::ChangeQuota {
+                qgroup_id, limit, ..
+            } => {
                 assert_eq!(qgroup_id, "0/256");
                 assert_eq!(limit, Some(500 * 1024 * 1024 * 1024));
             }
@@ -1587,7 +1934,11 @@ mod tests {
         let cmd = update(&mut state, Message::QuotaSubmit);
         assert!(matches!(cmd, Command::None));
         match &state.confirm_action {
-            Some(ConfirmAction::SetQuotaBelowUsage { new_limit, current_usage, .. }) => {
+            Some(ConfirmAction::SetQuotaBelowUsage {
+                new_limit,
+                current_usage,
+                ..
+            }) => {
                 assert_eq!(*new_limit, 512 * 1024 * 1024);
                 assert_eq!(*current_usage, 1024 * 1024 * 1024);
             }
@@ -1596,13 +1947,13 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // update() — Confirm(true/false) for RemoveSubvolume
+    // update() — Confirm(true/false) for UnmountSubvolume
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_update_confirm_true_remove_subvolume_returns_remove_command() {
+    fn test_update_confirm_true_unmount_subvolume_returns_unmount_command() {
         let mut state = AppState::new(make_config());
-        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+        state.confirm_action = Some(ConfirmAction::UnmountSubvolume {
             fs_uuid: "uuid-x".to_owned(),
             subvol_name: "@home".to_owned(),
             mount_point: PathBuf::from("/home"),
@@ -1610,18 +1961,21 @@ mod tests {
         });
         let cmd = update(&mut state, Message::Confirm(true));
         match cmd {
-            Command::RemoveSubvolume { mount_point, subvol_name } => {
+            Command::UnmountSubvolume {
+                mount_point,
+                subvol_name,
+            } => {
                 assert_eq!(mount_point, PathBuf::from("/home"));
                 assert_eq!(subvol_name, "@home");
             }
-            other => panic!("expected RemoveSubvolume command, got {other:?}"),
+            other => panic!("expected UnmountSubvolume command, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_update_confirm_true_remove_subvolume_transitions_to_dashboard() {
+    fn test_update_confirm_true_unmount_subvolume_transitions_to_dashboard() {
         let mut state = AppState::new(make_config());
-        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+        state.confirm_action = Some(ConfirmAction::UnmountSubvolume {
             fs_uuid: "uuid-x".to_owned(),
             subvol_name: "@home".to_owned(),
             mount_point: PathBuf::from("/home"),
@@ -1634,7 +1988,7 @@ mod tests {
     #[test]
     fn test_update_confirm_true_clears_confirm_action() {
         let mut state = AppState::new(make_config());
-        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+        state.confirm_action = Some(ConfirmAction::UnmountSubvolume {
             fs_uuid: "uuid-x".to_owned(),
             subvol_name: "@home".to_owned(),
             mount_point: PathBuf::from("/home"),
@@ -1647,7 +2001,7 @@ mod tests {
     #[test]
     fn test_update_confirm_false_returns_none_and_clears_confirm_action() {
         let mut state = AppState::new(make_config());
-        state.confirm_action = Some(ConfirmAction::RemoveSubvolume {
+        state.confirm_action = Some(ConfirmAction::UnmountSubvolume {
             fs_uuid: "uuid-x".to_owned(),
             subvol_name: "@home".to_owned(),
             mount_point: PathBuf::from("/home"),
@@ -1682,7 +2036,11 @@ mod tests {
         });
         let cmd = update(&mut state, Message::Confirm(true));
         match cmd {
-            Command::ChangeQuota { qgroup_id, limit, mount_point } => {
+            Command::ChangeQuota {
+                qgroup_id,
+                limit,
+                mount_point,
+            } => {
                 assert_eq!(qgroup_id, "0/256");
                 assert_eq!(limit, Some(512 * 1024 * 1024));
                 assert_eq!(mount_point, PathBuf::from("/mnt"));
@@ -1703,7 +2061,11 @@ mod tests {
         });
         let cmd = update(&mut state, Message::Confirm(true));
         assert!(matches!(cmd, Command::None));
-        assert!(state.error_message.as_ref().unwrap().contains("no longer found"));
+        assert!(state
+            .error_message
+            .as_ref()
+            .unwrap()
+            .contains("no longer found"));
     }
 
     // -----------------------------------------------------------------------
@@ -1721,7 +2083,10 @@ mod tests {
         });
         let cmd = update(&mut state, Message::Confirm(true));
         match cmd {
-            Command::DeleteSnapshot { snapshot_name, fs_mount } => {
+            Command::DeleteSnapshot {
+                snapshot_name,
+                fs_mount,
+            } => {
                 assert_eq!(snapshot_name, "home-snap-2026");
                 assert_eq!(fs_mount, PathBuf::from("/dev/sda1"));
             }
@@ -2018,7 +2383,13 @@ mod tests {
         };
         let cmd = update(&mut state, Message::WizardNext);
         match cmd {
-            Command::CreateSubvolume { name, mount_point, quota, compress, .. } => {
+            Command::CreateSubvolume {
+                name,
+                mount_point,
+                quota,
+                compress,
+                ..
+            } => {
                 assert_eq!(name, "@photos");
                 assert_eq!(mount_point, PathBuf::from("/home/user/photos"));
                 assert_eq!(quota, Some(50 * 1024 * 1024 * 1024));

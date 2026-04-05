@@ -19,7 +19,7 @@ use crate::config::AppConfig;
 use crate::model::{Filesystem, QuotaInfo, Subvolume};
 use crate::privilege::{InternalOp, PrivilegeGate};
 
-use self::types::{LsblkDevice, LsblkOutput, MountInfo};
+use self::types::{LsblkDevice, LsblkOutput, MountInfo, SubvolListEntry};
 
 /// Error type for btrfs command execution and parsing failures.
 #[derive(Debug, thiserror::Error)]
@@ -126,19 +126,19 @@ impl BtrfsRunner {
                 });
             }
 
-            crate::app::Command::RemoveSubvolume {
+            crate::app::Command::UnmountSubvolume {
                 mount_point,
                 subvol_name,
             } => {
-                let op = InternalOp::RemoveSubvolume {
+                let op = InternalOp::UnmountSubvolume {
                     mount_point,
                     subvol_name,
                 };
                 self.spawn_privileged(op, |result| {
                     if result.success {
-                        Message::SubvolRemoved(Ok(()))
+                        Message::SubvolUnmounted(Ok(()))
                     } else {
-                        Message::SubvolRemoved(Err(result.message))
+                        Message::SubvolUnmounted(Err(result.message))
                     }
                 });
             }
@@ -189,6 +189,46 @@ impl BtrfsRunner {
                         Message::ScrubStarted(Ok(()))
                     } else {
                         Message::ScrubStarted(Err(result.message))
+                    }
+                });
+            }
+
+            crate::app::Command::PurgeSubvolume {
+                subvol_id,
+                any_mount_point,
+                subvol_name,
+            } => {
+                let op = InternalOp::PurgeSubvolume {
+                    subvol_id,
+                    any_mount_point,
+                    subvol_name,
+                };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::SubvolPurged(Ok(()))
+                    } else {
+                        Message::SubvolPurged(Err(result.message))
+                    }
+                });
+            }
+
+            crate::app::Command::MountSubvolume {
+                device_path,
+                subvol_name,
+                mount_point,
+                compress,
+            } => {
+                let op = InternalOp::MountSubvolume {
+                    device_path,
+                    subvol_name,
+                    mount_point,
+                    compress,
+                };
+                self.spawn_privileged(op, |result| {
+                    if result.success {
+                        Message::SubvolMounted(Ok(()))
+                    } else {
+                        Message::SubvolMounted(Err(result.message))
                     }
                 });
             }
@@ -286,7 +326,24 @@ async fn load_all_data(timeout_secs: u64) -> Result<Vec<Filesystem>, BtrfsError>
         // Read quota data from sysfs (no root required).
         let qgroup_list = read_qgroup_sysfs(uuid);
 
-        let subvolumes = merge_subvolumes(uuid, &device_mounts, &qgroup_list);
+        // When running as root, augment with `btrfs subvolume list -u` to discover
+        // unmounted subvolumes and fill in UUID/generation for mounted ones.
+        let subvolumes = if PrivilegeGate::is_root() {
+            match run_btrfs_subvol_list(&any_mount, timeout_secs).await {
+                Ok(subvol_list) => {
+                    merge_subvolumes_with_list(uuid, &device_mounts, &subvol_list, &qgroup_list)
+                }
+                Err(err) => {
+                    // Graceful fallback: log the error and use mountinfo-only data.
+                    eprintln!(
+                        "WARN btrfs-mgr: fs_uuid={uuid} btrfs subvolume list failed; falling back to mountinfo-only data: {err}"
+                    );
+                    merge_subvolumes(uuid, &device_mounts, &qgroup_list)
+                }
+            }
+        } else {
+            merge_subvolumes(uuid, &device_mounts, &qgroup_list)
+        };
 
         filesystems.push(Filesystem {
             label: device
@@ -504,6 +561,184 @@ async fn run_lsblk(timeout_secs: u64) -> Result<LsblkOutput, BtrfsError> {
         context: "lsblk".to_owned(),
         detail: e.to_string(),
     })
+}
+
+/// Run `btrfs subvolume list -u <mount_point>` and return parsed entries.
+///
+/// Requires root — only call when [`PrivilegeGate::is_root()`] is true.
+/// Returns [`BtrfsError::CommandFailed`] on non-zero exit or timeout.
+async fn run_btrfs_subvol_list(
+    mount_point: &Path,
+    timeout_secs: u64,
+) -> Result<Vec<SubvolListEntry>, BtrfsError> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        Command::new("btrfs")
+            .arg("subvolume")
+            .arg("list")
+            .arg("-u")
+            .arg(mount_point)
+            .output(),
+    )
+    .await
+    .map_err(|_| BtrfsError::Timeout {
+        cmd: format!("btrfs subvolume list -u {}", mount_point.display()),
+        timeout_secs,
+    })?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BtrfsError::NotFound("btrfs".to_owned())
+        } else {
+            BtrfsError::Io(e)
+        }
+    })?;
+
+    if !output.status.success() {
+        return Err(BtrfsError::CommandFailed {
+            cmd: format!("btrfs subvolume list -u {}", mount_point.display()),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parsers::parse_subvol_list(&text))
+}
+
+/// Merge mountinfo entries with `btrfs subvolume list -u` output.
+///
+/// Mounted subvolumes (from mountinfo) get their `uuid` and `generation` filled
+/// in from the subvol list. Subvolumes that appear in the subvol list but have
+/// no corresponding mountinfo entry are added with `is_mounted = false` and
+/// `mount_point = None`.
+///
+/// The join key is the subvolume path: mountinfo stores `subvol_path` as e.g.
+/// `/@home` (with a leading `/`), while the subvol list gives `@home`. Both are
+/// normalised by stripping the leading `/` before comparison.
+fn merge_subvolumes_with_list(
+    fs_uuid: &str,
+    device_mounts: &[&MountInfo],
+    subvol_list: &[SubvolListEntry],
+    qgroup_list: &[parsers::QgroupInfo],
+) -> Vec<Subvolume> {
+    // Build a map from normalised path to subvol list entry for O(1) lookup.
+    let subvol_by_path: std::collections::HashMap<&str, &SubvolListEntry> =
+        subvol_list.iter().map(|e| (e.path.as_str(), e)).collect();
+
+    // Build the set of subvol IDs that appear in mountinfo so we can skip them
+    // when iterating the subvol list for unmounted entries.
+    let mounted_ids: std::collections::HashSet<u64> =
+        device_mounts.iter().filter_map(|m| m.subvol_id).collect();
+
+    let mut result: Vec<Subvolume> = Vec::with_capacity(subvol_list.len());
+
+    // Step 1: process all mountinfo entries (mounted subvolumes).
+    for m in device_mounts {
+        let Some(id) = m.subvol_id else {
+            continue;
+        };
+
+        let path = m
+            .subvol_path
+            .clone()
+            .unwrap_or_else(|| m.mount_point.to_string_lossy().into_owned());
+
+        let name = path
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or(&path)
+            .to_owned();
+
+        // Normalise the mountinfo subvol_path by stripping the leading '/'.
+        let normalised = path.trim_start_matches('/');
+
+        // Look up uuid/generation from the subvol list if available.
+        let (uuid, generation) = subvol_by_path
+            .get(normalised)
+            .map(|e| (e.uuid.clone(), e.generation))
+            .unwrap_or_else(|| (String::new(), 0));
+
+        let qgroup_id = format!("0/{id}");
+        let quota = lookup_quota(&qgroup_id, qgroup_list);
+
+        result.push(Subvolume {
+            id,
+            name,
+            path,
+            mount_point: Some(m.mount_point.clone()),
+            is_mounted: true,
+            is_snapshot: false,
+            is_readonly: false,
+            parent_uuid: None,
+            uuid,
+            generation,
+            quota,
+            compress: m.compress.clone(),
+            fs_uuid: fs_uuid.to_owned(),
+        });
+    }
+
+    // Step 2: add unmounted subvolumes — those in the subvol list but not in mountinfo.
+    for entry in subvol_list {
+        if mounted_ids.contains(&entry.id) {
+            // Already represented above as a mounted subvolume.
+            continue;
+        }
+
+        let name = entry
+            .path
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or(entry.path.as_str())
+            .to_owned();
+
+        let qgroup_id = format!("0/{}", entry.id);
+        let quota = lookup_quota(&qgroup_id, qgroup_list);
+
+        result.push(Subvolume {
+            id: entry.id,
+            name,
+            // Unmounted subvolumes: store the path without a leading '/' to match
+            // the convention in the `btrfs subvolume list` output.
+            path: entry.path.clone(),
+            mount_point: None,
+            is_mounted: false,
+            is_snapshot: false,
+            is_readonly: false,
+            parent_uuid: None,
+            uuid: entry.uuid.clone(),
+            generation: entry.generation,
+            quota,
+            compress: None,
+            fs_uuid: fs_uuid.to_owned(),
+        });
+    }
+
+    result
+}
+
+/// Look up quota for a qgroup ID from the qgroup list.
+///
+/// Returns [`QuotaInfo::default()`] when no entry is found.
+fn lookup_quota(qgroup_id: &str, qgroup_list: &[parsers::QgroupInfo]) -> QuotaInfo {
+    qgroup_list
+        .iter()
+        .find(|q| q.qgroupid == qgroup_id)
+        .map(|q| QuotaInfo {
+            qgroup_id: q.qgroupid.clone(),
+            referenced: q.referenced,
+            exclusive: q.exclusive,
+            max_referenced: if q.max_referenced == 0 {
+                None
+            } else {
+                Some(q.max_referenced)
+            },
+            max_exclusive: if q.max_exclusive == 0 {
+                None
+            } else {
+                Some(q.max_exclusive)
+            },
+        })
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -755,5 +990,151 @@ mod tests {
         let result = merge_subvolumes("uuid", &[&m], &[]);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].name, "fallback");
+    }
+
+    // -----------------------------------------------------------------------
+    // merge_subvolumes_with_list
+    // -----------------------------------------------------------------------
+
+    fn make_subvol_list_entry(
+        id: u64,
+        uuid: &str,
+        generation: u64,
+        top_level_id: u64,
+        path: &str,
+    ) -> SubvolListEntry {
+        SubvolListEntry {
+            id,
+            uuid: uuid.to_owned(),
+            generation,
+            top_level_id,
+            path: path.to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_merge_with_list_empty_inputs_returns_empty() {
+        let result = merge_subvolumes_with_list("fs-uuid", &[], &[], &[]);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_merge_with_list_mounted_subvol_gets_uuid_from_list() {
+        // mountinfo has /@home (subvol_path = "/@home"); subvol list has path = "@home".
+        let m = make_mount_info("/home", "/dev/sda1", Some("/@home"), Some(257), None);
+        let entry = make_subvol_list_entry(
+            257,
+            "a38aca56-6d40-6445-a93b-06d7174c6727",
+            51185,
+            5,
+            "@home",
+        );
+        let result = merge_subvolumes_with_list("fs-uuid", &[&m], &[entry], &[]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].uuid, "a38aca56-6d40-6445-a93b-06d7174c6727");
+        assert_eq!(result[0].generation, 51185);
+        assert!(result[0].is_mounted);
+        assert_eq!(result[0].mount_point, Some(PathBuf::from("/home")));
+    }
+
+    #[test]
+    fn test_merge_with_list_unmounted_subvol_added() {
+        // No mountinfo entries; subvol list has one entry — should be added as unmounted.
+        let entry = make_subvol_list_entry(258, "uuid-of-dev", 100, 5, "@dev");
+        let result = merge_subvolumes_with_list("fs-uuid", &[], &[entry], &[]);
+        assert_eq!(result.len(), 1);
+        assert!(!result[0].is_mounted);
+        assert_eq!(result[0].mount_point, None);
+        assert_eq!(result[0].uuid, "uuid-of-dev");
+        assert_eq!(result[0].path, "@dev");
+        assert_eq!(result[0].name, "@dev");
+    }
+
+    #[test]
+    fn test_merge_with_list_mixed_mounted_and_unmounted() {
+        let m = make_mount_info("/home", "/dev/sda1", Some("/@home"), Some(257), None);
+        let mounted_entry = make_subvol_list_entry(257, "uuid-home", 200, 5, "@home");
+        let unmounted_entry = make_subvol_list_entry(258, "uuid-dev", 100, 5, "@dev");
+        let result =
+            merge_subvolumes_with_list("fs-uuid", &[&m], &[mounted_entry, unmounted_entry], &[]);
+        assert_eq!(result.len(), 2);
+
+        let mounted = result.iter().find(|sv| sv.is_mounted).unwrap();
+        assert_eq!(mounted.id, 257);
+        assert_eq!(mounted.uuid, "uuid-home");
+
+        let unmounted = result.iter().find(|sv| !sv.is_mounted).unwrap();
+        assert_eq!(unmounted.id, 258);
+        assert_eq!(unmounted.uuid, "uuid-dev");
+    }
+
+    #[test]
+    fn test_merge_with_list_unmounted_subvol_has_no_mount_point() {
+        let entry = make_subvol_list_entry(259, "uuid-x", 0, 5, "@media");
+        let result = merge_subvolumes_with_list("fs-uuid", &[], &[entry], &[]);
+        assert_eq!(result[0].mount_point, None);
+        assert_eq!(result[0].compress, None);
+        assert!(!result[0].is_mounted);
+    }
+
+    #[test]
+    fn test_merge_with_list_unmounted_subvol_name_from_path() {
+        let entry = make_subvol_list_entry(260, "", 0, 5, "@/snapshots/2026-01-01");
+        let result = merge_subvolumes_with_list("fs-uuid", &[], &[entry], &[]);
+        // Last path component is "2026-01-01"
+        assert_eq!(result[0].name, "2026-01-01");
+    }
+
+    #[test]
+    fn test_merge_with_list_mounted_subvol_without_matching_list_entry_keeps_empty_uuid() {
+        // Mounted subvol whose subvol_path does not match any subvol list entry
+        // (e.g. btrfs list -u returned partial results) — uuid stays "".
+        let m = make_mount_info(
+            "/mnt/orphan",
+            "/dev/sda1",
+            Some("/@orphan"),
+            Some(999),
+            None,
+        );
+        let result = merge_subvolumes_with_list("fs-uuid", &[&m], &[], &[]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].uuid, "");
+        assert_eq!(result[0].generation, 0);
+        assert!(result[0].is_mounted);
+    }
+
+    #[test]
+    fn test_merge_with_list_fs_uuid_propagated() {
+        let entry = make_subvol_list_entry(300, "some-uuid", 0, 5, "@x");
+        let result = merge_subvolumes_with_list("my-fs-uuid", &[], &[entry], &[]);
+        assert_eq!(result[0].fs_uuid, "my-fs-uuid");
+    }
+
+    #[test]
+    fn test_merge_with_list_quota_applied_to_unmounted() {
+        let entry = make_subvol_list_entry(301, "uuid-q", 0, 5, "@q");
+        let qgroups = vec![crate::btrfs::parsers::QgroupInfo {
+            qgroupid: "0/301".to_owned(),
+            referenced: 1_000_000,
+            exclusive: 1_000_000,
+            max_referenced: 500_000_000,
+            max_exclusive: 0,
+        }];
+        let result = merge_subvolumes_with_list("fs", &[], &[entry], &qgroups);
+        assert_eq!(result[0].quota.referenced, 1_000_000);
+        assert_eq!(result[0].quota.max_referenced, Some(500_000_000));
+        assert_eq!(result[0].quota.max_exclusive, None);
+    }
+
+    #[test]
+    fn test_merge_with_list_subvol_path_normalisation() {
+        // mountinfo uses "/@home" (leading slash); subvol list uses "@home" (no slash).
+        // The join must succeed despite this difference.
+        let m = make_mount_info("/home/user", "/dev/sda1", Some("/@home"), Some(257), None);
+        let entry = make_subvol_list_entry(257, "uuid-match", 500, 5, "@home");
+        let result = merge_subvolumes_with_list("fs", &[&m], &[entry], &[]);
+        assert_eq!(result.len(), 1);
+        // UUID is filled from the subvol list — proves normalisation worked.
+        assert_eq!(result[0].uuid, "uuid-match");
     }
 }

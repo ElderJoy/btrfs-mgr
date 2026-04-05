@@ -34,7 +34,14 @@ pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
 
     render_main(state, frame, chunks[0]);
     super::render_status_bar(state, frame, chunks[1]);
-    render_help_bar(frame, chunks[2]);
+
+    // Context-sensitive help bar: show keys relevant to the selected subvol's mount state.
+    let selected_is_mounted = state
+        .selected_fs()
+        .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+        .map(|sv| sv.is_mounted)
+        .unwrap_or(true);
+    render_help_bar(frame, chunks[2], selected_is_mounted);
 }
 
 /// Handle a key event on the dashboard. Returns `Some(Message)` if consumed.
@@ -61,10 +68,15 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
 
         // Navigate to operation screens (only meaningful when a subvolume is selected).
         KeyCode::Char('e') | KeyCode::Char('E') => {
-            if state.selected_fs().is_some() {
-                Some(Message::ChangeScreen(crate::screens::Screen::ChangeQuota))
-            } else {
-                None
+            let sv = state
+                .selected_fs()
+                .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx));
+            match sv {
+                Some(sv) if !sv.is_mounted => Some(Message::SetError(
+                    "Cannot edit quota of an unmounted subvolume.".to_owned(),
+                )),
+                Some(_) => Some(Message::ChangeScreen(crate::screens::Screen::ChangeQuota)),
+                None => None,
             }
         }
         KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -80,10 +92,38 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
             if state
                 .selected_fs()
                 .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
-                .is_some()
+                .is_some_and(|sv| sv.is_mounted)
             {
                 Some(Message::ChangeScreen(
-                    crate::screens::Screen::RemoveSubvolume,
+                    crate::screens::Screen::UnmountSubvolume,
+                ))
+            } else {
+                None
+            }
+        }
+        KeyCode::Char('p') | KeyCode::Char('P') => {
+            if state
+                .selected_fs()
+                .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                .is_some_and(|sv| !sv.is_mounted)
+            {
+                Some(Message::ChangeScreen(
+                    crate::screens::Screen::PurgeSubvolume,
+                ))
+            } else {
+                None
+            }
+        }
+        KeyCode::Char('m') | KeyCode::Char('M') => {
+            if state
+                .selected_fs()
+                .and_then(|fs| fs.subvolumes.get(state.selected_sv_idx))
+                .is_some_and(|sv| !sv.is_mounted)
+            {
+                // Phase 4 will implement the MountSubvolume screen.
+                // For now navigate to it so the placeholder renders.
+                Some(Message::ChangeScreen(
+                    crate::screens::Screen::MountSubvolume,
                 ))
             } else {
                 None
@@ -246,7 +286,8 @@ fn render_subvolume_table(
         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
 
     let header = Row::new(vec![
-        Cell::from("Mount"),
+        Cell::from("St"),
+        Cell::from("Mount / Path"),
         Cell::from("Used"),
         Cell::from("Limit"),
         Cell::from("Use%"),
@@ -259,12 +300,27 @@ fn render_subvolume_table(
         .iter()
         .enumerate()
         .map(|(idx, sv)| {
-            // Mount point path, shortened with ~/
-            let mount_str = sv
-                .mount_point
-                .as_ref()
-                .map(|p| shorten_path(state, &p.to_string_lossy()))
-                .unwrap_or_else(|| sv.path.clone());
+            // Status column: filled circle (mounted) or empty circle (unmounted).
+            // True-color RGB avoids ANSI named-color glyph-width bugs in Konsole.
+            let (status_symbol, status_color) = if sv.is_mounted {
+                ("\u{25CF}", Color::Rgb(80, 200, 120)) // ● green
+            } else {
+                ("\u{25CB}", Color::Rgb(120, 120, 120)) // ○ gray
+            };
+            let status_cell = Cell::from(status_symbol).style(Style::default().fg(status_color));
+
+            // Mount column: show mount path for mounted subvols, fs-relative path in dim gray for unmounted.
+            let (mount_str, mount_color) = if sv.is_mounted {
+                let mp = sv
+                    .mount_point
+                    .as_ref()
+                    .map(|p| shorten_path(state, &p.to_string_lossy()))
+                    .unwrap_or_else(|| sv.path.clone());
+                (mp, Color::White)
+            } else {
+                (sv.path.clone(), Color::Rgb(120, 120, 120))
+            };
+            let mount_cell = Cell::from(mount_str).style(Style::default().fg(mount_color));
 
             // Usage
             let used_str = if sv.quota.referenced > 0 {
@@ -305,7 +361,8 @@ fn render_subvolume_table(
             };
 
             let row = Row::new(vec![
-                Cell::from(mount_str),
+                status_cell,
+                mount_cell,
                 Cell::from(used_str),
                 Cell::from(limit_str),
                 pct_cell,
@@ -321,7 +378,8 @@ fn render_subvolume_table(
         .collect();
 
     let widths = [
-        Constraint::Min(15),    // Mount
+        Constraint::Length(2),  // St
+        Constraint::Min(15),    // Mount / Path
         Constraint::Length(10), // Used
         Constraint::Length(10), // Limit
         Constraint::Length(6),  // Use%
@@ -336,19 +394,33 @@ fn render_subvolume_table(
 // Status and help bars
 // ---------------------------------------------------------------------------
 
-fn render_help_bar(frame: &mut Frame, area: Rect) {
-    let keys = vec![
+/// Render the keybinding help bar.
+///
+/// `selected_is_mounted` controls which operation keys are shown: mounted
+/// subvolumes offer `d=unmount` and `e=quota`; unmounted offer `m=mount` and `p=purge`.
+fn render_help_bar(frame: &mut Frame, area: Rect, selected_is_mounted: bool) {
+    // Common keys always shown.
+    let mut keys: Vec<(&str, &str)> = vec![
         (" Up/Dn ", "navigate"),
         (" Tab ", "switch disk"),
-        (" e ", "quota"),
         (" c ", "create"),
-        (" d ", "delete"),
         (" r ", "refresh"),
         (" q ", "quit"),
     ];
 
+    // Context-sensitive keys inserted before 'c'.
+    let mut context_keys: Vec<(&str, &str)> = if selected_is_mounted {
+        vec![(" e ", "quota"), (" d ", "unmount")]
+    } else {
+        vec![(" m ", "mount"), (" p ", "purge")]
+    };
+
+    // Build final key list: context keys first, then common keys.
+    context_keys.append(&mut keys);
+    let all_keys = context_keys;
+
     let mut spans: Vec<Span> = Vec::new();
-    for (key, desc) in keys {
+    for (key, desc) in all_keys {
         spans.push(Span::styled(
             key,
             Style::default().bg(Color::Rgb(80, 80, 80)).fg(Color::White),

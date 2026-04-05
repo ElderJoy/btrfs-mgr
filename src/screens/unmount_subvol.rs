@@ -1,12 +1,11 @@
-//! Remove-subvolume screen (FR-4): confirmation dialog before soft-removing a subvolume.
+//! Unmount-subvolume screen (FR-4): confirmation dialog before unmounting a subvolume.
 //!
-//! "Soft remove" means:
+//! "Unmount" means:
 //!   - Unmount the subvolume
 //!   - Comment-out its fstab entry
-//!   - Delete the btrfs subvolume itself
 //!
-//! The user sees the subvolume name, mount point, and current usage, then
-//! confirms with Enter or cancels with Esc.
+//! Data remains on disk. The user sees the subvolume name, mount point, and current
+//! usage, then confirms with Enter or cancels with Esc.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -24,7 +23,7 @@ use crate::screens::dashboard::format_bytes;
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Render the remove-subvolume confirmation screen into `area`.
+/// Render the unmount-subvolume confirmation screen into `area`.
 pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -40,7 +39,7 @@ pub fn render(state: &AppState, frame: &mut Frame, area: Rect) {
     render_help_bar(frame, chunks[2]);
 }
 
-/// Handle a key event on the remove-subvolume screen. Returns `Some(Message)` if consumed.
+/// Handle a key event on the unmount-subvolume screen. Returns `Some(Message)` if consumed.
 pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
     if key
         .modifiers
@@ -49,8 +48,8 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
         return None;
     }
 
-    // Only respond to keys when a ConfirmAction::RemoveSubvolume is pending.
-    let Some(ConfirmAction::RemoveSubvolume { .. }) = &state.confirm_action else {
+    // Only respond to keys when a ConfirmAction::UnmountSubvolume is pending.
+    let Some(ConfirmAction::UnmountSubvolume { .. }) = &state.confirm_action else {
         // Fall through to GoBack for Esc, otherwise consume nothing.
         if key.code == KeyCode::Esc {
             return Some(Message::GoBack);
@@ -72,14 +71,14 @@ pub fn handle_key(state: &AppState, key: KeyEvent) -> Option<Message> {
 
 fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
     let block = Block::default()
-        .title(" Remove Subvolume ")
+        .title(" Unmount Subvolume ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Red));
+        .border_style(Style::default().fg(Color::Yellow));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     match &state.confirm_action {
-        Some(ConfirmAction::RemoveSubvolume {
+        Some(ConfirmAction::UnmountSubvolume {
             subvol_name,
             mount_point,
             usage_bytes,
@@ -104,7 +103,7 @@ fn render_confirm_dialog(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // danger header
+            Constraint::Length(1), // info header
             Constraint::Length(1), // blank
             Constraint::Length(1), // name
             Constraint::Length(1), // mount
@@ -119,8 +118,10 @@ fn render_confirm_dialog(
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " DESTRUCTIVE OPERATION — This will permanently delete the subvolume.",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            " This will unmount the subvolume and remove it from fstab. Data remains on disk.",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         ))),
         chunks[0],
     );
@@ -178,7 +179,7 @@ fn render_confirm_dialog(
                 Style::default().fg(Color::Rgb(160, 160, 160)),
             )),
             Line::from(Span::styled(
-                "    1. Unmount the subvolume   2. Comment out its fstab entry   3. Delete it permanently",
+                "    1. Unmount the subvolume   2. Comment out its fstab entry",
                 Style::default().fg(Color::Rgb(230, 160, 0)),
             )),
         ]),
@@ -195,7 +196,9 @@ fn render_confirm_dialog(
             ),
             Span::styled(
                 "[Enter/Y]",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" yes  ", Style::default().fg(Color::Rgb(160, 160, 160))),
             Span::styled("[Esc/N]", Style::default().fg(Color::Green)),
@@ -293,7 +296,7 @@ fn render_subvol_details(state: &AppState, frame: &mut Frame, area: Rect) {
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " Press Enter to begin removal or Esc to cancel.",
+            " Press Enter to unmount or Esc to cancel.",
             Style::default().fg(Color::Rgb(160, 200, 160)),
         ))),
         chunks[4],
@@ -305,7 +308,7 @@ fn render_subvol_details(state: &AppState, frame: &mut Frame, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_help_bar(frame: &mut Frame, area: Rect) {
-    let keys: &[(&str, &str)] = &[(" Enter/Y ", "confirm delete"), (" Esc/N ", "cancel")];
+    let keys: &[(&str, &str)] = &[(" Enter/Y ", "confirm unmount"), (" Esc/N ", "cancel")];
     let mut spans: Vec<Span> = Vec::new();
     for (key, desc) in keys {
         spans.push(Span::styled(
@@ -344,8 +347,8 @@ mod tests {
         })
     }
 
-    fn remove_action() -> ConfirmAction {
-        ConfirmAction::RemoveSubvolume {
+    fn unmount_action() -> ConfirmAction {
+        ConfirmAction::UnmountSubvolume {
             fs_uuid: "uuid-x".to_owned(),
             subvol_name: "@home".to_owned(),
             mount_point: PathBuf::from("/home"),
@@ -358,88 +361,88 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // With a pending RemoveSubvolume action
+    // With a pending UnmountSubvolume action
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_remove_subvol_handle_key_enter_with_action_confirms_true() {
+    fn test_unmount_subvol_handle_key_enter_with_action_confirms_true() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Enter));
         assert!(matches!(msg, Some(Message::Confirm(true))));
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_y_with_action_confirms_true() {
+    fn test_unmount_subvol_handle_key_y_with_action_confirms_true() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Char('y')));
         assert!(matches!(msg, Some(Message::Confirm(true))));
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_uppercase_y_with_action_confirms_true() {
+    fn test_unmount_subvol_handle_key_uppercase_y_with_action_confirms_true() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Char('Y')));
         assert!(matches!(msg, Some(Message::Confirm(true))));
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_esc_with_action_confirms_false() {
+    fn test_unmount_subvol_handle_key_esc_with_action_confirms_false() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Esc));
         assert!(matches!(msg, Some(Message::Confirm(false))));
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_n_with_action_confirms_false() {
+    fn test_unmount_subvol_handle_key_n_with_action_confirms_false() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Char('n')));
         assert!(matches!(msg, Some(Message::Confirm(false))));
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_uppercase_n_with_action_confirms_false() {
+    fn test_unmount_subvol_handle_key_uppercase_n_with_action_confirms_false() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Char('N')));
         assert!(matches!(msg, Some(Message::Confirm(false))));
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_other_key_with_action_returns_none() {
+    fn test_unmount_subvol_handle_key_other_key_with_action_returns_none() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         // 'r' has no binding on this screen.
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Char('r')));
         assert!(msg.is_none());
     }
 
     // -----------------------------------------------------------------------
-    // Without a pending RemoveSubvolume action
+    // Without a pending UnmountSubvolume action
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_remove_subvol_handle_key_esc_without_action_returns_go_back() {
+    fn test_unmount_subvol_handle_key_esc_without_action_returns_go_back() {
         let state = make_state(); // confirm_action is None
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Esc));
         assert!(matches!(msg, Some(Message::GoBack)));
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_enter_without_action_returns_none() {
+    fn test_unmount_subvol_handle_key_enter_without_action_returns_none() {
         let state = make_state();
         let msg = handle_key(&state, key(crossterm::event::KeyCode::Enter));
         assert!(msg.is_none());
     }
 
     #[test]
-    fn test_remove_subvol_handle_key_ctrl_modifier_returns_none() {
+    fn test_unmount_subvol_handle_key_ctrl_modifier_returns_none() {
         let mut state = make_state();
-        state.confirm_action = Some(remove_action());
+        state.confirm_action = Some(unmount_action());
         let k = crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('y'),
             crossterm::event::KeyModifiers::CONTROL,
