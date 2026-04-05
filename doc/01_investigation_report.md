@@ -30,7 +30,7 @@ remote filesystems, automated scheduling.
 ## Current Architecture
 
 This is a greenfield project. There is no existing codebase. The project directory
-`` contains only the `doc/` folder with the PRD.
+The project directory contains only the `doc/` folder with the PRD.
 
 ### Relevant External Commands and Their JSON/Text Output
 

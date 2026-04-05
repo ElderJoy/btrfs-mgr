@@ -170,7 +170,7 @@ Note: if ALL subvolumes of a filesystem were unmounted and root=5 is not mounted
 
 ### 5. Recovering Last Mount Point from Commented Fstab
 
-The `FstabEditor::comment_out()` (`src/fstab.rs:139`) stores commented entries as `#REMOVED# UUID=...    /home/user/dev    btrfs    subvol=/@dev,...    0    0`. The full original line is preserved after `#REMOVED# `.
+The `FstabEditor::comment_out()` (`src/fstab.rs:139`) stores commented entries as `#REMOVED# UUID=...    /home/user/code    btrfs    subvol=/@code,...    0    0`. The full original line is preserved after `#REMOVED# `.
 
 To recover the mount point for pre-filling the mount prompt: parse the commented line by stripping `#REMOVED# ` prefix, then re-parsing the line as a 6-field fstab entry. The `subvol=` option also tells us the subvolume name.
 

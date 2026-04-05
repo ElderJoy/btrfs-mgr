@@ -294,7 +294,7 @@ mod tests {
     fn parse_device_stats_entry_nonzero_errors() {
         let json = r#"{
             "device_stats": [{
-                "device": "/dev/sdc2",
+                "device": "/dev/sda2",
                 "write_io_errs": 3,
                 "read_io_errs": 1,
                 "flush_io_errs": 0,

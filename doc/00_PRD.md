@@ -25,20 +25,20 @@ A single-user Linux desktop owner who manages their own storage. Not a sysadmin 
 
 ### Current Storage Layout
 
-**SSD1 (Generic 2 TB):**
+**SSD1 (~1.9 TB):**
 - btrfs filesystem labeled `data1` (~1.6 TB)
-- Subvolume `@games` → `~/games` (quota: 1200 GB)
+- Subvolume `@steam` → `~/steam` (quota: 1200 GB)
 
-**SSD2 (Samsung 970 EVO Plus 2 TB):**
+**SSD2 (~2 TB):**
 - btrfs filesystem labeled `data` (~1.6 TB)
-- Subvolume `@dev` → `~/dev` (quota: 500 GB, zstd:3 compression)
-- Subvolume `@documents` → `~/Documents` (quota: 300 GB, zstd:3 compression)
+- Subvolume `@code` → `~/code` (quota: 500 GB, zstd:3 compression)
+- Subvolume `@docs` → `~/Documents` (quota: 300 GB, zstd:3 compression)
 - Subvolume `@media` → `~/media` (quota: 500 GB, zstd:3 compression)
-- Subvolume `@ai` → `~/ai` (quota: 500 GB, zstd:3 compression)
+- Subvolume `@work` → `~/work` (quota: 500 GB, zstd:3 compression)
 
 ### Mount Convention
 
-All subvolumes mount under `/home/user/` using these fstab options:
+All subvolumes mount under `$HOME/` using these fstab options:
 - `subvol=@name,defaults,noatime,discard=async,nofail`
 - Plus `compress=zstd:3` for non-game data subvolumes
 
@@ -58,7 +58,7 @@ The application opens to a dashboard showing all btrfs subvolumes across all SSD
 - Total pool size and free space
 
 **Information displayed per subvolume:**
-- Mount point path (shortened: `/home/user/dev` → `~/dev`)
+- Mount point path (shortened: `/home/user/code` → `~/dev`)
 - Current usage (in human-readable units: GB/TB)
 - Quota limit (or "no limit" if unlimited)
 - Usage percentage relative to quota

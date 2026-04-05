@@ -874,13 +874,13 @@ none       100%      500M         500M         500M
     // parse_mountinfo
     // -----------------------------------------------------------------------
 
-    // Sample data from the real system (from the hotfix brief).
+    // Sample mountinfo data with generic paths for testing.
     const SAMPLE_MOUNTINFO: &str = "\
-92 32 0:40 /@games /home/user/games rw,noatime shared:62 - btrfs /dev/sdb1 rw,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@games
-117 32 0:39 /@documents /home/user/Documents rw,noatime shared:66 - btrfs /dev/sda2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@documents
-240 32 0:39 /@dev /home/user/dev rw,noatime shared:68 - btrfs /dev/sda2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@dev
+92 32 0:40 /@steam /mnt/steam rw,noatime shared:62 - btrfs /dev/sdb1 rw,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@steam
+117 32 0:39 /@docs /home/user/Documents rw,noatime shared:66 - btrfs /dev/sda2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@docs
+240 32 0:39 /@code /home/user/code rw,noatime shared:68 - btrfs /dev/sda2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@code
 123 32 0:39 /@media /home/user/media rw,noatime shared:70 - btrfs /dev/sda2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=258,subvol=/@media
-247 32 0:39 /@ai /home/user/ai rw,noatime shared:72 - btrfs /dev/sda2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=259,subvol=/@ai";
+247 32 0:39 /@work /home/user/work rw,noatime shared:72 - btrfs /dev/sda2 rw,compress=zstd:3,ssd,discard=async,space_cache=v2,subvolid=259,subvol=/@work";
 
     #[test]
     fn parse_mountinfo_returns_only_btrfs_entries() {
@@ -906,9 +906,9 @@ none       100%      500M         500M         500M
     fn parse_mountinfo_extracts_mount_points() {
         let entries = parse_mountinfo(SAMPLE_MOUNTINFO);
         let mount_points: Vec<&Path> = entries.iter().map(|e| e.mount_point.as_path()).collect();
-        assert!(mount_points.contains(&Path::new("/home/user/games")));
+        assert!(mount_points.contains(&Path::new("/mnt/steam")));
         assert!(mount_points.contains(&Path::new("/home/user/Documents")));
-        assert!(mount_points.contains(&Path::new("/home/user/dev")));
+        assert!(mount_points.contains(&Path::new("/home/user/code")));
     }
 
     #[test]
@@ -916,7 +916,7 @@ none       100%      500M         500M         500M
         let entries = parse_mountinfo(SAMPLE_MOUNTINFO);
         let games = entries
             .iter()
-            .find(|e| e.mount_point == Path::new("/home/user/games"))
+            .find(|e| e.mount_point == Path::new("/mnt/steam"))
             .expect("games entry not found");
         assert_eq!(games.device, "/dev/sdb1");
     }
@@ -928,7 +928,7 @@ none       100%      500M         500M         500M
             .iter()
             .find(|e| e.mount_point == Path::new("/home/user/Documents"))
             .expect("Documents entry not found");
-        assert_eq!(docs.subvol_path.as_deref(), Some("/@documents"));
+        assert_eq!(docs.subvol_path.as_deref(), Some("/@docs"));
     }
 
     #[test]
@@ -955,10 +955,10 @@ none       100%      500M         500M         500M
     #[test]
     fn parse_mountinfo_no_compress_returns_none() {
         let entries = parse_mountinfo(SAMPLE_MOUNTINFO);
-        // games is on sdb1 without compress=
+        // steam is on sdb1 without compress=
         let games = entries
             .iter()
-            .find(|e| e.mount_point == Path::new("/home/user/games"))
+            .find(|e| e.mount_point == Path::new("/mnt/steam"))
             .expect("games entry not found");
         assert!(
             games.compress.is_none(),
@@ -1349,17 +1349,17 @@ no stats available
 [/dev/sda1].flush_io_errs    0
 [/dev/sda1].corruption_errs  0
 [/dev/sda1].generation_errs  0
-[/dev/sdb2].write_io_errs    0
-[/dev/sdb2].read_io_errs     0
-[/dev/sdb2].flush_io_errs    0
-[/dev/sdb2].corruption_errs  0
-[/dev/sdb2].generation_errs  0
+[/dev/sdb1].write_io_errs    0
+[/dev/sdb1].read_io_errs     0
+[/dev/sdb1].flush_io_errs    0
+[/dev/sdb1].corruption_errs  0
+[/dev/sdb1].generation_errs  0
 ";
         let stats = parse_device_stats(input);
         assert_eq!(stats.len(), 2);
         // BTreeMap returns alphabetical order.
         assert_eq!(stats[0].device, "/dev/sda1");
-        assert_eq!(stats[1].device, "/dev/sdb2");
+        assert_eq!(stats[1].device, "/dev/sdb1");
     }
 
     #[test]

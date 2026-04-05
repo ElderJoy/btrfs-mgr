@@ -1114,10 +1114,10 @@ UUID=bbb\t/home\tbtrfs\tdefaults\t0\t0
 
     #[test]
     fn find_commented_by_subvol_name_finds_slash_form() {
-        // "subvol=/@dev" (with leading slash — common in real-world fstabs)
-        let editor = fstab_with_commented_entry("subvol=/@dev,noatime", "/home/user/dev");
-        let result = editor.find_commented_by_subvol_name("@dev");
-        assert!(result.is_some(), "should find entry with subvol=/@dev");
+        // "subvol=/@code" (with leading slash — common in real-world fstabs)
+        let editor = fstab_with_commented_entry("subvol=/@code,noatime", "/home/user/code");
+        let result = editor.find_commented_by_subvol_name("@code");
+        assert!(result.is_some(), "should find entry with subvol=/@code");
     }
 
     #[test]
