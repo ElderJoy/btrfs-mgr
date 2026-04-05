@@ -220,7 +220,7 @@ fn render_filesystem_block(
     // Inner layout: usage bar (3 lines) + subvolume table (rest)
     let inner_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(3)])
+        .constraints([Constraint::Length(2), Constraint::Min(3)])
         .split(inner);
 
     render_usage_bar(frame, inner_chunks[0], fs);
