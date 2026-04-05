@@ -3,7 +3,7 @@
 **Date**: 2026-04-04
 **Phase**: Architecture
 **Author**: architect
-**Status**: Draft
+**Status**: Updated after Phase 1 implementation
 **References**: [Investigation Report](./01_investigation_report.md), [PRD](./00_PRD.md)
 
 ---
@@ -22,12 +22,14 @@
 
 | # | Question | Resolution |
 |---|----------|------------|
-| 1 | btrfs-progs minimum version | Require 6.1+. Use `--format json` for `qgroup show`, `device stats`, `filesystem df`, AND `subvolume list`. Startup version check; fail with clear message. |
+| 1 | btrfs-progs minimum version | Require 6.1+. Startup version check; warn if unparseable. **Note: `--format json` does NOT exist in btrfs-progs through v6.6 — all btrfs commands use text parsing or sysfs.** |
 | 2 | Privilege escalation UX | Sudo re-exec with terminal state management: suspend crossterm raw mode + leave alternate screen before sudo spawn, re-acquire after. |
-| 3 | Subvolume list parsing | Use `--format json` (resolved by Q1: 6.1+ required). |
+| 3 | Subvolume discovery | **Changed: use `/proc/self/mountinfo` for mounted subvolumes (no root required). Not `btrfs subvolume list` (requires root, no JSON).** |
 | 4 | Top-level temporary mount | `mkdtemp` for unique path under `/tmp`. |
 | 5 | fstab entry format | Detect and match sibling entries on the same filesystem (indentation, option order). |
 | 6 | Filesystem labels/UUIDs | Use `lsblk -J` with `LABEL,UUID,FSTYPE` columns instead of `btrfs filesystem show`. |
+| 7 | Quota data source | **New: read from `/sys/fs/btrfs/<uuid>/qgroups/0_<id>/{referenced,max_referenced,...}` (sysfs, no root required). Fallback: `btrfs qgroup show --raw -re` (text, requires root).** |
+| 8 | Filesystem usage | **New: use `nix::sys::statvfs::statvfs()` syscall (matches `df` output, no root). Not `btrfs filesystem df` which shows block group allocation, not actual usage.** |
 
 ---
 
@@ -53,8 +55,8 @@
 | `src/screens/compression.rs` | FR-6 compsize results |
 | `src/screens/health.rs` | FR-7 scrub + device errors |
 | `src/btrfs/mod.rs` | `BtrfsRunner` struct, command dispatch |
-| `src/btrfs/types.rs` | Serde structs for JSON deserialization of btrfs/lsblk output |
-| `src/btrfs/parsers.rs` | Text parsers for scrub status, compsize output |
+| `src/btrfs/types.rs` | Serde structs for lsblk JSON; plain structs for MountInfo, FsDfEntry |
+| `src/btrfs/parsers.rs` | Text parsers for mountinfo, btrfs version, qgroup show, fs df, scrub status, compsize |
 | `src/fstab.rs` | `FstabEditor`: parse, backup, add, comment-out, atomic write |
 | `src/privilege.rs` | `PrivilegeGate`: EUID check, terminal suspend/resume, sudo re-exec |
 | `src/config.rs` | Runtime configuration (env-based defaults, CLI args) |
@@ -73,7 +75,7 @@ The TUI event loop drives rendering via screen modules (pure functions over `&Ap
 Rendered at: `/tmp/btrfs-mgr-dataflow.svg`
 Source: `/tmp/btrfs-mgr-dataflow.d2`
 
-Dashboard load sequence: Refresh message -> BtrfsRunner spawns parallel `lsblk`, `subvolume list`, `qgroup show` tasks -> parse JSON -> merge into `Vec<Filesystem>` -> send `CommandResult::DataLoaded` via mpsc -> `update()` stores in `AppState` -> next render cycle draws the dashboard.
+Dashboard load sequence: Refresh message -> BtrfsRunner spawns async task -> reads `lsblk -J` (JSON), `/proc/self/mountinfo` (text), sysfs qgroups, and `statvfs` -> merges into `Vec<Filesystem>` -> sends `Message::DataLoaded` via bounded mpsc -> `update()` stores in `AppState` -> next render cycle draws the dashboard. All data sources are non-root.
 
 ### Privilege Escalation Sequence Diagram
 
@@ -88,7 +90,7 @@ For any root-requiring operation: `PrivilegeGate` checks EUID -> if not root: di
 |------|----|---------|-----------|
 | Event loop | `update()` | sync fn call (`Message -> Vec<Command>`) | TEA pattern: synchronous state transitions |
 | `update()` | `BtrfsRunner` | `Command` enum dispatched via `tokio::spawn` | Non-blocking: long ops (compsize, scrub) must not freeze UI |
-| `BtrfsRunner` tasks | Event loop | `mpsc::UnboundedSender<CommandResult>` | Multiple concurrent tasks can complete independently |
+| `BtrfsRunner` tasks | Event loop | `mpsc::Sender<Message>` (bounded, cap 64) | Bounded channel per arch review; back-pressure prevents unbounded growth |
 | `PrivilegeGate` | sudo subprocess | `tokio::process::Command` (stdout pipe) | Captures JSON result from child process |
 | `FstabEditor` | `/etc/fstab` | `std::fs` sync read/write + rename | Atomic write; runs inside sudo child process (already root) |
 | Screen modules | `AppState` | `&AppState` (read-only borrow) | Pure rendering: screens never mutate state |
@@ -135,6 +137,8 @@ pub struct Subvolume {
     pub uuid: String,
     pub generation: u64,
     pub quota: QuotaInfo,
+    /// Compression algorithm and level (e.g. "zstd:3"), None if not compressed.
+    pub compress: Option<String>,
     /// Filesystem UUID this subvolume belongs to.
     pub fs_uuid: String,
 }
@@ -323,6 +327,7 @@ pub enum Message {
     Tick,
 
     // -- Navigation --
+    Navigate(NavDirection),  // Up, Down, NextFs, PrevFs
     ChangeScreen(Screen),
     GoBack,
 
@@ -368,7 +373,7 @@ pub enum Command {
     None,
     /// Multiple commands to execute.
     Batch(Vec<Command>),
-    /// Load all filesystem data (lsblk + subvol list + qgroup show).
+    /// Load all filesystem data (lsblk + mountinfo + sysfs qgroups + statvfs).
     LoadData,
     /// Load snapshots for a filesystem.
     LoadSnapshots { mount_point: PathBuf },
@@ -464,22 +469,23 @@ Note: This trait is used for organizational convention. Because each screen modu
 ```rust
 /// Executes btrfs and related commands as async tasks, sending results via channel.
 pub struct BtrfsRunner {
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,  // bounded channel, capacity 64
+    config: AppConfig,
 }
 
 impl BtrfsRunner {
-    pub fn new(tx: mpsc::UnboundedSender<Message>) -> Self;
+    pub fn new(tx: mpsc::Sender<Message>, config: AppConfig) -> Self;
 
     /// Execute a Command by spawning appropriate async tasks.
     pub fn execute(&self, cmd: Command);
 }
 ```
 
-The `BtrfsRunner` does not use a trait because there is exactly one implementation and no need for mocking (integration tests will test against real or mock btrfs output at the process level).
+The `BtrfsRunner` does not use a trait because there is exactly one implementation and no need for mocking. The bounded channel (capacity 64) prevents unbounded memory growth per arch review condition #2.
 
 ### Module: `src/btrfs/types.rs`
 
-#### JSON deserialization types (serde)
+#### lsblk JSON deserialization (only JSON source — all btrfs commands use text/sysfs)
 
 ```rust
 /// Top-level wrapper for `lsblk -J` output.
@@ -501,81 +507,44 @@ pub struct LsblkDevice {
     pub fstype: Option<String>,
     pub children: Option<Vec<LsblkDevice>>,
 }
+```
 
-/// JSON output from `btrfs qgroup show --format json`.
-#[derive(Debug, Deserialize)]
-pub struct QgroupShowOutput {
-    #[serde(rename = "__header")]
-    pub header: Option<serde_json::Value>,
-    pub qgroup_show: Vec<QgroupEntry>,
-}
+#### Parsed data types (populated from text parsing / sysfs, NOT JSON)
 
-#[derive(Debug, Deserialize)]
-pub struct QgroupEntry {
-    pub qgroupid: String,
-    #[serde(rename = "referenced")]
-    pub referenced: u64,
-    #[serde(rename = "max_referenced")]
-    pub max_referenced: u64,
-    #[serde(rename = "exclusive")]
-    pub exclusive: u64,
-    #[serde(rename = "max_exclusive")]
-    pub max_exclusive: u64,
-    pub path: Option<String>,
-}
-
-/// JSON output from `btrfs subvolume list --format json`.
-#[derive(Debug, Deserialize)]
-pub struct SubvolListOutput {
-    pub subvolume_list: Vec<SubvolEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SubvolEntry {
-    pub id: u64,
-    pub gen: u64,
-    pub top_level: u64,
-    pub path: String,
-    pub uuid: Option<String>,
-    pub parent_uuid: Option<String>,
-    #[serde(default)]
-    pub readonly: bool,
-}
-
-/// JSON output from `btrfs filesystem df --format json`.
-#[derive(Debug, Deserialize)]
-pub struct FsDfOutput {
-    pub filesystem_df: Vec<FsDfEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct FsDfEntry {
-    pub bg_type: String,
-    pub bg_profile: String,
-    pub bg_used: u64,
-    pub bg_total: u64,
-}
-
-/// JSON output from `btrfs device stats --format json`.
-#[derive(Debug, Deserialize)]
-pub struct DeviceStatsOutput {
-    pub device_stats: Vec<DeviceStatsEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DeviceStatsEntry {
+```rust
+/// A parsed line from /proc/self/mountinfo (btrfs entries only).
+pub struct MountInfo {
+    pub mount_point: PathBuf,
+    pub fs_type: String,
     pub device: String,
-    pub write_io_errs: u64,
-    pub read_io_errs: u64,
-    pub flush_io_errs: u64,
-    pub corruption_errs: u64,
-    pub generation_errs: u64,
+    pub subvol_path: Option<String>,   // from subvol= in super_options
+    pub subvol_id: Option<u64>,        // from subvolid= in super_options
+    pub compress: Option<String>,      // from compress= in super_options (e.g. "zstd:3")
+    pub super_options: String,
+}
+
+/// Parsed qgroup entry from sysfs or `btrfs qgroup show --raw -re` text.
+pub struct QgroupInfo {
+    pub qgroupid: String,
+    pub referenced: u64,
+    pub exclusive: u64,
+    pub max_referenced: u64,   // 0 = no limit
+    pub max_exclusive: u64,    // 0 = no limit
 }
 ```
 
 ### Module: `src/btrfs/parsers.rs`
 
 ```rust
+/// Parse /proc/self/mountinfo, returning only btrfs entries.
+pub fn parse_mountinfo(content: &str) -> Vec<MountInfo>;
+
+/// Parse `btrfs qgroup show --raw -re` text output.
+pub fn parse_qgroup_show(output: &str) -> Vec<QgroupInfo>;
+
+/// Parse `btrfs filesystem df --raw` text output.
+pub fn parse_fs_df_raw(output: &str) -> Vec<FsDfEntry>;
+
 /// Parse `btrfs scrub status` text output into ScrubInfo.
 pub fn parse_scrub_status(output: &str) -> Result<ScrubInfo, ParseError>;
 
@@ -583,7 +552,6 @@ pub fn parse_scrub_status(output: &str) -> Result<ScrubInfo, ParseError>;
 pub fn parse_compsize(output: &str) -> Result<CompStats, ParseError>;
 
 /// Check btrfs-progs version from `btrfs --version` output.
-/// Returns (major, minor) or error.
 pub fn parse_btrfs_version(output: &str) -> Result<(u32, u32), ParseError>;
 ```
 
@@ -853,9 +821,9 @@ Argument parsing: `std::env::args()` with manual matching (3 flags, no need for 
 
 ### Serialization
 
-- `serde::Deserialize` on all `btrfs/types.rs` structs for JSON parsing
+- `serde::Deserialize` on `LsblkOutput`/`LsblkDevice` for `lsblk -J` JSON parsing (the only JSON data source)
 - `serde::{Serialize, Deserialize}` on `InternalOp` and `OpResult` for sudo re-exec communication
-- No custom serde implementations needed; all types map directly to JSON fields
+- All other data (mountinfo, qgroups, fs df, scrub status) uses text parsing or sysfs reads — no serde
 
 ### Initialization / Wiring (main.rs startup sequence)
 
@@ -865,8 +833,8 @@ Argument parsing: `std::env::args()` with manual matching (3 flags, no need for 
 3. AppConfig::from_env()
 4. Check btrfs-progs version (spawn `btrfs --version`, parse, compare)
 5. ratatui::init() → Terminal
-6. Create mpsc::unbounded_channel()
-7. Create BtrfsRunner with tx clone
+6. Create mpsc::channel(64) — bounded, capacity 64
+7. Create BtrfsRunner with tx clone and config
 8. Create AppState::default() with config
 9. Execute Command::LoadData (initial dashboard load)
 10. Enter event loop: tokio::select! on EventStream + rx
@@ -879,10 +847,10 @@ Argument parsing: `std::env::args()` with manual matching (3 flags, no need for 
 
 | Metric | Estimate | Notes |
 |--------|----------|-------|
-| Computational complexity | O(S) per refresh where S = number of subvolumes | 3 JSON parses + 1 merge pass. S is typically < 20. |
+| Computational complexity | O(S) per refresh where S = number of subvolumes | 1 JSON parse (lsblk) + mountinfo text parse + sysfs reads + statvfs calls + merge. S is typically < 20. |
 | Memory per entity | ~500 bytes per Subvolume, ~200 bytes per Filesystem | At 2 filesystems, 10 subvolumes: ~7 KB. Negligible. |
 | Concurrency topology | 1 event loop task + N spawned command tasks (N = 1-3 concurrent) | No shared mutable state. All communication via mpsc channel. |
-| Critical path latency (dashboard load) | ~100-200ms | 3 subprocess spawns (parallel) + JSON parse. Dominated by process spawn overhead. |
+| Critical path latency (dashboard load) | ~50-100ms | 1 subprocess (lsblk) + file reads (mountinfo, sysfs) + statvfs syscalls. Faster than original 3-subprocess design. |
 | Privilege escalation latency | ~1-5s | Dominated by sudo password prompt (user typing). Terminal suspend/resume is ~1ms. |
 | compsize scan | 2-60s depending on subvolume size | Background task with progress indicator. Not on critical path. |
 
@@ -895,44 +863,34 @@ Argument parsing: `std::env::args()` with manual matching (3 flags, no need for 
 | Terminal state management during sudo re-exec | Raw mode suspend/resume may fail or leave terminal in bad state if sudo is cancelled (Ctrl+C) | High | Always wrap in a guard: `disable_raw_mode` + `LeaveAlternateScreen` before spawn; `enable_raw_mode` + `EnterAlternateScreen` in a finally/drop block. Test with sudo timeout and Ctrl+C during password prompt. |
 | fstab atomic write | `rename()` across filesystems fails (`EXDEV`). `/etc/fstab.new.<pid>` must be on same filesystem as `/etc/fstab`. | Medium | Write temp file in `/etc/` (same directory), not `/tmp/`. This guarantees same filesystem. |
 | Create subvolume rollback | Multi-step operation (mkdir, mount top-level, create subvol, set quota, unmount, fstab, mount, chown) — failure at any step requires unwinding. | High | Implement as a sequence of steps with a `Vec<RollbackAction>` stack. Each successful step pushes its undo. On failure, pop and execute all rollback actions. Define `RollbackAction` enum: `Unmount(PathBuf)`, `RemoveDir(PathBuf)`, `UndoFstab(String)`, `UnmountToplevel(PathBuf)`. |
-| btrfs JSON output format stability | JSON field names/structure may vary between btrfs-progs versions | Medium | Pin minimum version at 6.1. Use `#[serde(default)]` on optional fields. Integration tests with captured JSON output from btrfs-progs 6.1 and latest. |
-| Scrub status text parsing | No JSON support; format may change between versions | Low | Parse conservatively: match known keys, skip unknown lines. Chrono format string for timestamps tested against captured output. |
-| Investigation confidence (8/10) | Investigation scored 8/10. Terminal state handoff and rollback logic identified as key risks. | Medium | Explicit rollback state machine and terminal guard struct in this design address the identified risks. |
+| sysfs qgroup path stability | `/sys/fs/btrfs/<uuid>/qgroups/` layout is kernel-internal, not a stable ABI | Low | Confirmed present on kernel 6.x. Fallback: if sysfs unreadable, dashboard shows "-" for quota columns. |
+| Konsole ANSI color rendering | ANSI palette color 8 (DarkGray) causes glyph-width bugs in Konsole | Resolved | All colors use true-color RGB values (`Color::Rgb(80, 80, 80)`) instead of named ANSI colors. |
+| Scrub status text parsing | No JSON support; format may change between versions | Low | Parse conservatively: match known keys, skip unknown lines. |
 
 ---
 
 ## Implementation Plan
 
-### Phase 1: Skeleton and Dashboard (read-only)
+### Phase 1: Skeleton and Dashboard (read-only) — COMPLETE
 
 **Complexity**: 6/10
 
-**Files**:
-- `create: Cargo.toml`
-- `create: src/main.rs`
-- `create: src/app.rs`
-- `create: src/model.rs`
-- `create: src/config.rs`
-- `create: src/screens/mod.rs`
-- `create: src/screens/dashboard.rs`
-- `create: src/btrfs/mod.rs`
-- `create: src/btrfs/types.rs`
-- `create: src/btrfs/parsers.rs`
+**Files created**: `Cargo.toml`, `src/main.rs`, `src/app.rs`, `src/model.rs`, `src/config.rs`, `src/screens/mod.rs`, `src/screens/dashboard.rs`, `src/btrfs/mod.rs`, `src/btrfs/types.rs`, `src/btrfs/parsers.rs`
 
-**Implement**:
-- `Cargo.toml` with dependencies: `ratatui 0.30`, `crossterm 0.28`, `tokio` (full), `color-eyre 0.6`, `serde` + `serde_json`, `chrono`, `nix`, `thiserror`
+**Implemented**:
+- `Cargo.toml` with dependencies: `ratatui 0.30`, `crossterm 0.28`, `tokio` (full), `color-eyre 0.6`, `serde` + `serde_json`, `chrono`, `nix` (features: user, fs), `thiserror`, `futures`
 - `AppConfig::from_env()` — env-based configuration
-- `model.rs` — all domain structs (`Filesystem`, `Subvolume`, `QuotaInfo`)
-- `btrfs/types.rs` — all serde deserialization structs for lsblk, qgroup show, subvol list, fs df
-- `btrfs/parsers.rs` — `parse_btrfs_version()`
-- `btrfs/mod.rs` — `BtrfsRunner` with `LoadData` command (lsblk + subvol list + qgroup show + fs df, parallel)
-- `app.rs` — `AppState`, `Message` (subset: `KeyPress`, `Tick`, `Refresh`, `DataLoaded`, `ChangeScreen`, `GoBack`), `Command` (subset: `None`, `LoadData`, `Quit`), `update()` for dashboard navigation
+- `model.rs` — all domain structs (`Filesystem`, `Subvolume` with `compress` field, `QuotaInfo`, etc.)
+- `btrfs/types.rs` — `LsblkOutput`/`LsblkDevice` (serde JSON), `MountInfo` (plain struct from mountinfo parser)
+- `btrfs/parsers.rs` — `parse_btrfs_version()`, `parse_mountinfo()`, `parse_qgroup_show()`, `parse_fs_df_raw()`
+- `btrfs/mod.rs` — `BtrfsRunner` with bounded mpsc channel (cap 64), `LoadData` command: `lsblk -J` + `/proc/self/mountinfo` + sysfs qgroups + `statvfs` — all non-root. Device model inherited from parent disk in lsblk tree.
+- `app.rs` — `AppState`, `Message` (with `Navigate(NavDirection)` for Up/Down/NextFs/PrevFs), `Command`, `update()` — 'q' quits on dashboard, GoBack on other screens
 - `screens/mod.rs` — `Screen` enum, dispatch
-- `screens/dashboard.rs` — render filesystem sections with subvolume table, usage bars, color coding, keybinding help bar
-- `main.rs` — entry point with full startup sequence, event loop, version check
-- Unit tests for JSON parsing (btrfs types) and version parsing
+- `screens/dashboard.rs` — filesystem sections with usage bar (background-colored spaces, no Gauge widget), subvolume table (Mount, Used, Limit, Use%, Compr), Tab/Shift+Tab filesystem switching, color-coded usage %, path shortening (`~/`), true-color RGB styling (no ANSI DarkGray — Konsole bug)
+- `main.rs` — startup sequence, event loop with `tokio::select!`, version check
+- 123 unit tests
 
-**Exit criteria**: `cargo build` succeeds. Running the binary on a btrfs system shows the dashboard with real data. `cargo test` passes for parsers.
+**Exit criteria**: PASSED. `cargo build`, `cargo clippy -- -D warnings`, `cargo test` (123 pass), `cargo fmt --check` all clean. Dashboard shows real data on 2-SSD btrfs system with quota data from sysfs.
 
 ---
 
@@ -1047,7 +1005,7 @@ Argument parsing: `std::env::args()` with manual matching (3 flags, no need for 
 |---|----------|--------------------|--------|-------|---------------|
 | 1 | TEA (Elm Architecture) pattern | TEA vs tui-realm vs ad-hoc | TEA | 9/10 | Officially documented ratatui pattern. Maps 1:1 to PRD screen structure. |
 | 2 | Single crate | Single crate vs workspace | Single crate | 10/10 | User-resolved. No second consumer. Eliminates workspace overhead. |
-| 3 | JSON for btrfs commands (6.1+) | JSON vs text parsing vs mixed | JSON for all 4 commands | 9/10 | User-resolved. 6.1+ is safe for 2024+ distros. Eliminates fragile text parsing. |
+| 3 | Text parsing + sysfs for btrfs data | JSON vs text parsing vs sysfs | **Text/sysfs (JSON does not exist in btrfs-progs v6.6)** | 9/10 | Discovered during implementation: `--format json` is not available. `/proc/self/mountinfo` + sysfs qgroups + `statvfs` provide all data without root. |
 | 4 | `lsblk -J` for labels/UUIDs | lsblk vs `btrfs filesystem show` text parse | lsblk | 9/10 | User-resolved. One JSON command replaces a text-only command. |
 | 5 | Sudo re-exec with terminal handoff | sudo re-exec vs polkit vs setuid vs message-only | sudo re-exec | 8/10 | User-resolved. Battle-tested pattern. Score reduced because terminal state handoff is a non-trivial interaction requiring careful implementation. |
 | 6 | mkdtemp for top-level mount | Fixed path vs mkdtemp | mkdtemp | 9/10 | User-resolved. Avoids collision. Standard POSIX pattern. |
@@ -1060,6 +1018,10 @@ Argument parsing: `std::env::args()` with manual matching (3 flags, no need for 
 | 13 | Errors as String at module boundary | String vs shared error enum vs anyhow | String | 7/10 | TUI only needs display text. Avoids coupling between modules. Score reduced: loses error variant matching at call site, but no call site needs it (all errors become status bar text). |
 | 14 | RollbackAction stack for create subvol | Stack-based rollback vs saga pattern vs manual | Stack-based rollback | 8/10 | Simple, predictable, debuggable. Each step pushes its undo. On failure, unwind in reverse order. |
 | 15 | `tokio::process::Command` for all subprocesses | tokio vs std::process::Command with spawn_blocking | tokio | 9/10 | Already using tokio for event loop. Native async integration. No spawn_blocking overhead. |
+| 16 | `statvfs` for filesystem usage | statvfs vs `btrfs filesystem df` | statvfs | 10/10 | `btrfs filesystem df` shows block group allocation, not actual usage. `statvfs` matches `df` output. No root, no subprocess. |
+| 17 | sysfs for quota data | sysfs vs `btrfs qgroup show` | sysfs | 10/10 | `/sys/fs/btrfs/<uuid>/qgroups/` is world-readable — no root needed. Eliminates the biggest non-root limitation. |
+| 18 | True-color RGB instead of ANSI palette | `Color::DarkGray` vs `Color::Rgb(80,80,80)` | RGB | 10/10 | Konsole renders ANSI color 8 with incorrect glyph widths, causing text distortion. True-color avoids the bug. |
+| 19 | Custom bar instead of Gauge widget | ratatui Gauge vs background-colored spaces | Custom bar | 9/10 | Gauge uses Unicode block characters (`█`) that have ambiguous width in some terminals. Spaces with bg color are universally safe. |
 
 ---
 
